@@ -615,7 +615,7 @@ rolling out the matching app. Run the migrations after their prerequisites.
 | Migration | Prerequisites | Verification |
 | --- | --- | --- |
 | `sql/add_atomic_saved_meal_presets.sql` | Saved-meal preset and food catalog migrations | A user can create and replace a preset they own. A rejected replacement preserves the original items. |
-| `sql/add_workout_set_operations.sql` | Workout sessions, exercise-log cascade and legacy RLS migrations | Creating an exercise in a session creates its first set. Concurrent appends preserve the order and a deletion renumbers the remaining sets. |
+| `sql/add_workout_set_operations.sql` | Workout sessions, exercise-log cascade and legacy RLS migrations | Creating an exercise in a session creates its first set. Concurrent appends receive distinct numbers. Deleting a set preserves the order and stored numbers of the remaining sets. |
 | `sql/add_tracked_item_dose_history.sql` | `sql/add_tracked_items.sql` | Existing tracked amounts and dose counts remain readable. Changing a dose definition preserves historical amounts and counts. |
 | `sql/add_tracked_supplement_onboarding.sql` | `sql/add_tracked_items.sql` | Onboarding writes the selected supplement defaults atomically, and the choices appear on the tracker. |
 
