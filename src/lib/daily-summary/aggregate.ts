@@ -1,3 +1,4 @@
+import { readWhoopDays } from "@/lib/whoop/stored-days";
 import { getServerSupabase } from "@/lib/supabase/server";
 import { sleepDetailFromRaw, userCalibratingFromRaw } from "@/lib/whoop/raw";
 import {
@@ -43,7 +44,7 @@ export async function aggregateDailyData(date: string, userId: string): Promise<
     trackedResult,
     exerciseLogsResult,
     treadmillResult,
-    whoopResult,
+    [whoopRow],
   ] = await Promise.all([
     supabase.from("meals").select("*").eq("date", date).eq("user_id", userId).order("time_hour").order("time_minute"),
     supabase.from("food_logs").select("*").eq("date", date).eq("user_id", userId),
@@ -58,7 +59,7 @@ export async function aggregateDailyData(date: string, userId: string): Promise<
       .eq("user_id", userId),
     supabase.from("exercise_logs").select("*").eq("date", date).eq("user_id", userId),
     supabase.from("treadmill_sessions").select("*").eq("date", date).eq("user_id", userId),
-    supabase.from("whoop_data").select("*").eq("date", date).eq("user_id", userId).single(),
+    readWhoopDays(supabase, date, date, userId),
   ]);
 
   const meals = mealsResult.data || [];
@@ -272,23 +273,23 @@ export async function aggregateDailyData(date: string, userId: string): Promise<
   };
 
   // Build Whoop summary
-  const whoop: WhoopSummary | null = whoopResult.data
+  const whoop: WhoopSummary | null = whoopRow
     ? {
-        recovery_score: whoopResult.data.recovery_score,
-        hrv_rmssd: whoopResult.data.hrv_rmssd,
-        resting_heart_rate: whoopResult.data.resting_heart_rate,
-        spo2_percentage: whoopResult.data.spo2_percentage,
-        skin_temp_celsius: whoopResult.data.skin_temp_celsius,
-        sleep_score: whoopResult.data.sleep_score,
-        sleep_duration_minutes: whoopResult.data.sleep_duration_minutes,
-        strain_score: whoopResult.data.strain_score,
-        kilojoules: whoopResult.data.kilojoules,
-        avg_heart_rate: whoopResult.data.avg_heart_rate,
-        max_heart_rate: whoopResult.data.max_heart_rate,
+        recovery_score: whoopRow.recovery_score,
+        hrv_rmssd: whoopRow.hrv_rmssd,
+        resting_heart_rate: whoopRow.resting_heart_rate,
+        spo2_percentage: whoopRow.spo2_percentage,
+        skin_temp_celsius: whoopRow.skin_temp_celsius,
+        sleep_score: whoopRow.sleep_score,
+        sleep_duration_minutes: whoopRow.sleep_duration_minutes,
+        strain_score: whoopRow.strain_score,
+        kilojoules: whoopRow.kilojoules,
+        avg_heart_rate: whoopRow.avg_heart_rate,
+        max_heart_rate: whoopRow.max_heart_rate,
         // Already archived in raw_data by the sync; promoted here so analysis
         // reading daily_summaries can finally see it.
-        ...sleepDetailFromRaw(whoopResult.data.raw_data),
-        user_calibrating: userCalibratingFromRaw(whoopResult.data.raw_data),
+        ...sleepDetailFromRaw(whoopRow.raw_data),
+        user_calibrating: userCalibratingFromRaw(whoopRow.raw_data),
       }
     : null;
 

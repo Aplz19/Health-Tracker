@@ -1,13 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { createServerClient } from "@supabase/ssr";
-import {
-  getValidAccessToken,
-  fetchCycles,
-  fetchRecoveries,
-  fetchSleep,
-} from "@/lib/whoop/client";
-import { selectDailyCycles } from "@/lib/whoop/daily-cycles";
+import { getValidAccessToken } from "@/lib/whoop/client";
+import { syncWhoopRange } from "@/lib/whoop/sync";
+import { addDays, localDateString } from "@/lib/daily-summary/date";
+import { readWhoopDays } from "@/lib/whoop/stored-days";
 
 function getSupabase() {
   // Use service role key for server operations (bypasses RLS)
@@ -35,25 +32,6 @@ async function getUserFromRequest(request: NextRequest) {
   return user;
 }
 
-// Convert milliseconds to minutes
-function msToMinutes(ms: number): number {
-  return Math.round(ms / 60000);
-}
-
-// Get the date string from an ISO timestamp (in local timezone based on offset)
-function getDateFromTimestamp(timestamp: string, offset?: string): string {
-  const date = new Date(timestamp);
-  const match = offset?.match(/^([+-])(\d{2}):(\d{2})$/);
-  if (!match) return date.toISOString().split("T")[0];
-
-  const [, sign, hours, minutes] = match;
-  const direction = sign === "+" ? 1 : -1;
-  const offsetMinutes = direction * (Number(hours) * 60 + Number(minutes));
-  return new Date(date.getTime() + offsetMinutes * 60_000)
-    .toISOString()
-    .split("T")[0];
-}
-
 export async function POST(request: NextRequest) {
   try {
     const user = await getUserFromRequest(request);
@@ -78,96 +56,14 @@ export async function POST(request: NextRequest) {
     const days = body.days || 7;
 
     // Calculate date range
-    const endDate = new Date();
-    const startDate = new Date();
-    startDate.setDate(startDate.getDate() - days);
+    const endStr = localDateString(new Date(), body.timeZone ?? "UTC");
+    const startStr = addDays(endStr, -days);
 
-    const startStr = startDate.toISOString().split("T")[0];
-    const endStr = endDate.toISOString().split("T")[0];
-
-    // Fetch all data in parallel using v2 standalone endpoints
-    const [cycles, recoveries, sleeps] = await Promise.all([
-      fetchCycles(accessToken, startStr, endStr),
-      fetchRecoveries(accessToken, startStr, endStr),
-      fetchSleep(accessToken, startStr, endStr),
-    ]);
-
-    if (cycles.length === 0) {
-      return NextResponse.json({
-        success: true,
-        synced: 0,
-        message: "No cycles found for date range",
-        dateRange: { start: startStr, end: endStr },
-      });
-    }
-
-    const daysByDate = selectDailyCycles(cycles, recoveries, sleeps, (cycle) =>
-      getDateFromTimestamp(cycle.start, cycle.timezone_offset)
-    );
-
-    // Process and store data
-    const supabase = getSupabase();
-    const processedData = [];
-
-    for (const [cycleDate, { cycle, recovery, sleep }] of daysByDate) {
-      // Calculate sleep duration from sleep data
-      let sleepDurationMinutes: number | null = null;
-      let sleepScore: number | null = null;
-
-      if (sleep?.score) {
-        const totalSleepMs =
-          (sleep.score.stage_summary?.total_light_sleep_time_milli || 0) +
-          (sleep.score.stage_summary?.total_slow_wave_sleep_time_milli || 0) +
-          (sleep.score.stage_summary?.total_rem_sleep_time_milli || 0);
-        sleepDurationMinutes = msToMinutes(totalSleepMs);
-        sleepScore = Math.round(sleep.score.sleep_performance_percentage || 0);
-      }
-
-      const dayData = {
-        user_id: user.id,
-        date: cycleDate,
-        cycle_id: cycle.id,
-        recovery_score: recovery?.score?.recovery_score ?? null,
-        hrv_rmssd: recovery?.score?.hrv_rmssd_milli ?? null,
-        resting_heart_rate: recovery?.score?.resting_heart_rate ?? null,
-        spo2_percentage: recovery?.score?.spo2_percentage ?? null,
-        skin_temp_celsius: recovery?.score?.skin_temp_celsius ?? null,
-        sleep_id: sleep?.id ?? null,
-        sleep_score: sleepScore,
-        sleep_duration_minutes: sleepDurationMinutes,
-        strain_score: cycle.score?.strain ?? null,
-        kilojoules: cycle.score?.kilojoule ?? null,
-        avg_heart_rate: cycle.score?.average_heart_rate ?? null,
-        max_heart_rate: cycle.score?.max_heart_rate ?? null,
-        raw_data: {
-          cycle,
-          recovery: recovery ?? null,
-          sleep: sleep ?? null,
-        },
-        updated_at: new Date().toISOString(),
-      };
-
-      processedData.push(dayData);
-    }
-
-    // Upsert data into database
-    if (processedData.length > 0) {
-      const { error } = await supabase
-        .from("whoop_data")
-        .upsert(processedData, { onConflict: "user_id,date" });
-
-      if (error) {
-        console.error("Database upsert error:", error);
-        return NextResponse.json(
-          { error: "Failed to save data" },
-          { status: 500 }
-        );
-      }
-    }
-
+    const result = await syncWhoopRange(getSupabase(), user.id, startStr, endStr, accessToken);
     return NextResponse.json({
       success: true,
-      synced: processedData.length,
+      synced: result.days,
+      ...(result.days === 0 && { message: "No cycles found for date range" }),
       dateRange: { start: startStr, end: endStr },
     });
   } catch (err) {
@@ -192,7 +88,7 @@ export async function GET(request: NextRequest) {
   const searchParams = request.nextUrl.searchParams;
   const date = searchParams.get("date");
 
-  if (!date) {
+  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
     return NextResponse.json(
       { error: "Date parameter required" },
       { status: 400 }
@@ -200,24 +96,8 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    const supabase = getSupabase();
-    const { data, error } = await supabase
-      .from("whoop_data")
-      .select("*")
-      .eq("date", date)
-      .eq("user_id", user.id)
-      .single();
-
-    if (error && error.code !== "PGRST116") {
-      // PGRST116 is "not found"
-      console.error("Database fetch error:", error);
-      return NextResponse.json(
-        { error: "Failed to fetch data" },
-        { status: 500 }
-      );
-    }
-
-    return NextResponse.json({ data: data || null });
+    const [day] = await readWhoopDays(getSupabase(), date, date, user.id);
+    return NextResponse.json({ data: day ?? null });
   } catch (err) {
     console.error("Fetch error:", err);
     return NextResponse.json(

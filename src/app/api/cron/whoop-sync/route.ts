@@ -74,7 +74,8 @@ export async function GET(request: NextRequest) {
         const accessToken = await getValidAccessToken(userId);
         if (!accessToken) throw new Error("No valid access token");
 
-        const r = await syncWhoopRange(supabase, userId, startStr, today, accessToken);
+        // A member east of the job's timezone may already have woken tomorrow.
+        const r = await syncWhoopRange(supabase, userId, startStr, addDays(today, 1), accessToken);
         // WHOOP exposes only a current snapshot of body weight, so sampling it
         // once a day is how a series gets built. Never fatal: a token issued
         // before read:body_measurement simply reports skipped.

@@ -95,7 +95,7 @@ export function WhoopSettings() {
       await fetch("/api/whoop/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ days: 7 }),
+        body: JSON.stringify({ days: 7, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }),
       });
       // Refresh status after sync
       await checkStatus();
@@ -114,7 +114,7 @@ export function WhoopSettings() {
       const response = await fetch("/api/whoop/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ days }),
+        body: JSON.stringify({ days, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }),
       });
       const result = await response.json();
       if (result.success) {

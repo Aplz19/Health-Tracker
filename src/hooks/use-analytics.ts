@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useCallback } from "react";
+import { readWhoopDays } from "@/lib/whoop/stored-days";
 import { supabase } from "@/lib/supabase/client";
 import { getCached, hasCached, setCached } from "@/lib/client-cache";
 import { SUPPLEMENT_METRIC_TABLES } from "@/lib/analytics/config";
@@ -8,7 +9,6 @@ import type {
   ExerciseSet,
   Food,
   TreadmillSession,
-  WhoopData,
 } from "@/lib/supabase/types";
 import { format, subDays, startOfDay } from "date-fns";
 
@@ -219,7 +219,7 @@ export function useAnalytics(
       // startup from five network round trips in series to one parallel round.
       const [
         { data: foodLogs },
-        { data: whoopData },
+        whoopData,
         { data: exerciseLogs },
         { data: cardioLogs },
       ] = await Promise.all([
@@ -246,14 +246,7 @@ export function useAnalytics(
             iron
           )
         `).gte("date", startDate).lte("date", endDate),
-        supabase
-          .from("whoop_data")
-          .select(
-            "date, recovery_score, hrv_rmssd, resting_heart_rate, sleep_score, sleep_duration_minutes, strain_score, spo2_percentage, skin_temp_celsius, kilojoules, avg_heart_rate, max_heart_rate"
-          )
-          .gte("date", startDate)
-          .lte("date", endDate)
-          .order("date", { ascending: true }),
+        readWhoopDays(supabase, startDate, endDate),
         supabase
           .from("exercise_logs")
           .select(`
@@ -322,7 +315,7 @@ export function useAnalytics(
         nutritionByDate[date].iron += (f.iron || 0) * multiplier;
       });
 
-      const whoop: DailyWhoop[] = (whoopData as WhoopData[] | null)?.map((d) => ({
+      const whoop: DailyWhoop[] = whoopData.map((d) => ({
         date: d.date,
         recovery: d.recovery_score,
         hrv: d.hrv_rmssd,

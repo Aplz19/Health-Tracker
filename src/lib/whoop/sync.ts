@@ -1,8 +1,7 @@
 /**
  * Shared Whoop -> whoop_data sync.
  *
- * Used by both the nightly cron and scripts/backfill-whoop.ts so the two can
- * never drift apart.
+ * The manual route, cron, webhook and backfill share this writer.
  *
  * Two bugs this exists to fix:
  *
@@ -25,22 +24,17 @@
 
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { fetchCycles, fetchRecoveries, fetchSleep, getValidAccessToken } from "./client";
-import { selectDailyCycles } from "./daily-cycles";
+import { selectDailyCycles, wakeDate } from "./daily-cycles";
+import { readWhoopRaw } from "./raw";
+import { loadStoredRows } from "./stored-days";
+import { addDays } from "../daily-summary/date";
+import type { WhoopDayData } from "./types";
 
 /** Late-scored recoveries need a wide enough window to ever be collected. */
 export const DEFAULT_SYNC_LOOKBACK_DAYS = 7;
 
 function msToMinutes(ms: number): number {
   return Math.round(ms / 60000);
-}
-
-/**
- * Date a cycle belongs to. Cycles start on waking, so the UTC date matches the
- * local date for US mornings -- and critically this matches how the original
- * import dated its 365 rows. Changing it would misalign existing history.
- */
-function getDateFromTimestamp(timestamp: string): string {
-  return new Date(timestamp).toISOString().split("T")[0];
 }
 
 /** Keep an existing value rather than overwriting it with null. */
@@ -70,31 +64,63 @@ export async function syncWhoopRange(
   const accessToken = token ?? (await getValidAccessToken(userId));
   if (!accessToken) throw new Error("No valid access token");
 
+  // WHOOP filters API collections by timestamp. Include overnight sleep and
+  // events on either side of UTC midnight, then filter by the member's day.
+  const fromUTC = addDays(startStr, -2);
+  const utcToday = new Date().toISOString().slice(0, 10);
+  const paddedEnd = addDays(endStr, 1);
+  const toUTC = paddedEnd < utcToday ? paddedEnd : utcToday;
   const [cycles, recoveries, sleeps] = await Promise.all([
-    fetchCycles(accessToken, startStr, endStr),
-    fetchRecoveries(accessToken, startStr, endStr),
-    fetchSleep(accessToken, startStr, endStr),
+    fetchCycles(accessToken, fromUTC, toUTC),
+    fetchRecoveries(accessToken, fromUTC, toUTC),
+    fetchSleep(accessToken, fromUTC, toUTC),
   ]);
 
-  if (cycles.length === 0) {
-    return { days: 0, withRecovery: 0, withSleep: 0, preserved: 0 };
-  }
+  if (!cycles.length) return { days: 0, withRecovery: 0, withSleep: 0, preserved: 0 };
 
-  const daysByDate = selectDailyCycles(cycles, recoveries, sleeps, (cycle) =>
-    getDateFromTimestamp(cycle.start)
+  const stored = await loadStoredRows(supabase, startStr, endStr, userId);
+  const existingByCycle = new Map<number, WhoopDayData>();
+  const storedByDate = new Map(stored.map((row) => [row.date, row]));
+  // Follow only occupied destinations. A historical chain of shifted rows
+  // can extend beyond the one-day margin read by loadStoredRows.
+  const destinations = new Set(stored.filter((r) => r.date >= startStr && r.date <= endStr).map((r) => r.date));
+  const firstLoaded = addDays(startStr, -1);
+  const lastLoaded = addDays(endStr, 1);
+  for (const date of destinations) {
+    if (!storedByDate.has(date) && (date < firstLoaded || date > lastLoaded)) {
+      const { data, error } = await supabase.from("whoop_data").select("*")
+        .eq("user_id", userId).eq("date", date).maybeSingle();
+      if (error) throw error;
+      if (data) storedByDate.set(date, data as WhoopDayData);
+    }
+    const raw = readWhoopRaw(storedByDate.get(date)?.raw_data);
+    const actual = wakeDate(raw.sleep, raw.cycle);
+    if (actual) destinations.add(actual);
+  }
+  const archived = [...storedByDate.values()].sort((a, b) => a.updated_at.localeCompare(b.updated_at))
+    .map((row) => {
+      if (row.cycle_id != null) existingByCycle.set(row.cycle_id, row);
+      return readWhoopRaw(row.raw_data);
+    });
+  const cyclesById = new Map(archived.flatMap(({ cycle }) => cycle ? [[cycle.id, cycle] as const] : []));
+  for (const cycle of cycles) cyclesById.set(cycle.id, cycle);
+  const daysByDate = selectDailyCycles(
+    [...cyclesById.values()],
+    [...archived.flatMap((raw) => raw.recovery ? [raw.recovery] : []), ...recoveries],
+    [...archived.flatMap((raw) => raw.sleep ? [raw.sleep] : []), ...sleeps],
   );
 
-  // Read what is already stored so a fetch that returns nothing cannot erase it.
-  const dates = [...daysByDate.keys()];
-  const existingByDate = new Map<string, Record<string, unknown>>();
-  for (let i = 0; i < dates.length; i += 200) {
-    const { data, error } = await supabase
-      .from("whoop_data")
-      .select("*")
-      .eq("user_id", userId)
-      .in("date", dates.slice(i, i + 200));
-    if (error) throw new Error(`Database error: ${error.message}`);
-    for (const row of data ?? []) existingByDate.set(String(row.date), row);
+  const freshIds = new Set(cycles.map((c) => c.id));
+  const dates = new Set([...daysByDate].filter(([date, day]) =>
+    date >= startStr && date <= endStr && freshIds.has(day.cycle.id)
+  ).map(([date]) => date));
+  // If writing a date displaces a legacy row that belongs to another day,
+  // include that day in the same database statement, even at a range edge.
+  for (const date of dates) {
+    const occupant = storedByDate.get(date);
+    const raw = readWhoopRaw(occupant?.raw_data);
+    const actual = wakeDate(raw.sleep, raw.cycle);
+    if (actual && daysByDate.has(actual)) dates.add(actual);
   }
 
   let withRecovery = 0;
@@ -103,9 +129,10 @@ export async function syncWhoopRange(
   const rows = [];
 
   for (const [date, { cycle, recovery, sleep }] of daysByDate) {
-    const stored = existingByDate.get(date);
-    // Only fill missing measurements from the cycle they belong to.
-    const existing = stored && (stored.cycle_id == null || stored.cycle_id === cycle.id) ? stored : {};
+    if (!dates.has(date)) continue;
+    const existing: Partial<WhoopDayData> = existingByCycle.get(cycle.id) ?? {};
+    const savedSleep = readWhoopRaw(existing.raw_data).sleep;
+    const sameSleep = !savedSleep?.nap && (!sleep || !existing.sleep_id || existing.sleep_id === sleep.id);
 
     let sleepDurationMinutes: number | null = null;
     let sleepScore: number | null = null;
@@ -128,9 +155,9 @@ export async function syncWhoopRange(
       resting_heart_rate: coalesce(recovery?.score?.resting_heart_rate, existing.resting_heart_rate),
       spo2_percentage: coalesce(recovery?.score?.spo2_percentage, existing.spo2_percentage),
       skin_temp_celsius: coalesce(recovery?.score?.skin_temp_celsius, existing.skin_temp_celsius),
-      sleep_id: coalesce(sleep?.id, existing.sleep_id),
-      sleep_score: coalesce(sleepScore, existing.sleep_score),
-      sleep_duration_minutes: coalesce(sleepDurationMinutes, existing.sleep_duration_minutes),
+      sleep_id: coalesce(sleep?.id, sameSleep ? existing.sleep_id : null),
+      sleep_score: coalesce(sleepScore, sameSleep ? existing.sleep_score : null),
+      sleep_duration_minutes: coalesce(sleepDurationMinutes, sameSleep ? existing.sleep_duration_minutes : null),
       strain_score: coalesce(cycle.score?.strain, existing.strain_score),
       kilojoules: coalesce(cycle.score?.kilojoule, existing.kilojoules),
       avg_heart_rate: coalesce(cycle.score?.average_heart_rate, existing.avg_heart_rate),
@@ -138,7 +165,7 @@ export async function syncWhoopRange(
       raw_data: {
         cycle,
         recovery: recovery ?? (existing.raw_data as { recovery?: unknown })?.recovery ?? null,
-        sleep: sleep ?? (existing.raw_data as { sleep?: unknown })?.sleep ?? null,
+        sleep: sleep ?? (sameSleep ? savedSleep : null) ?? null,
       },
       updated_at: new Date().toISOString(),
     };
@@ -150,10 +177,10 @@ export async function syncWhoopRange(
     rows.push(merged);
   }
 
-  for (let i = 0; i < rows.length; i += 200) {
+  if (rows.length) {
     const { error } = await supabase
       .from("whoop_data")
-      .upsert(rows.slice(i, i + 200), { onConflict: "user_id,date" });
+      .upsert(rows, { onConflict: "user_id,date" });
     if (error) throw new Error(`Database error: ${error.message}`);
   }
 

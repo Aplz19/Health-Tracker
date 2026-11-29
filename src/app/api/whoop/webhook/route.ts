@@ -107,7 +107,7 @@ export async function POST(request: NextRequest) {
   const start = addDays(today, -(WINDOW_DAYS - 1));
 
   try {
-    const result = await syncWhoopRange(supabase, userId, start, today);
+    const result = await syncWhoopRange(supabase, userId, start, addDays(today, 1));
 
     // Refresh the summaries for the same days. Without this the app and all
     // analysis keep reading a stale summary until the nightly cron, which
