@@ -2,7 +2,7 @@
 
 import { TrendingUp, TrendingDown, Minus } from "lucide-react";
 import { Sparkline } from "./sparkline";
-import { calculateStats } from "@/hooks/use-analytics";
+import { calculateStats } from "@/lib/analytics/stats";
 
 interface MetricCardProps {
   title: string;
@@ -22,6 +22,7 @@ export function MetricCard({
   onClick,
 }: MetricCardProps) {
   const stats = calculateStats(data);
+  const trend = stats?.trend ?? 0;
 
   const formatValue = (value: number) => {
     if (decimals > 0) {
@@ -30,15 +31,15 @@ export function MetricCard({
     return Math.round(value).toLocaleString();
   };
 
-  const TrendIcon = stats.trend > 2
+  const TrendIcon = trend > 2
     ? TrendingUp
-    : stats.trend < -2
+    : trend < -2
     ? TrendingDown
     : Minus;
 
-  const trendColor = stats.trend > 2
+  const trendColor = trend > 2
     ? "text-green-500"
-    : stats.trend < -2
+    : trend < -2
     ? "text-red-500"
     : "text-muted-foreground";
 
@@ -54,23 +55,28 @@ export function MetricCard({
           </p>
           <div className="flex items-baseline gap-1 mt-1">
             <span className="text-2xl font-bold" style={{ color }}>
-              {formatValue(stats.average)}
+              {stats ? formatValue(stats.average) : "No data"}
             </span>
-            <span className="text-sm text-muted-foreground">{unit}</span>
+            {stats && <span className="text-sm text-muted-foreground">{unit}</span>}
           </div>
         </div>
-        <div className={`flex items-center gap-1 text-xs ${trendColor}`}>
-          <TrendIcon className="h-3 w-3" />
-          <span>{Math.abs(stats.trend).toFixed(0)}%</span>
-        </div>
+        {stats?.trend != null && (
+          <div className={`flex items-center gap-1 text-xs ${trendColor}`}>
+            <TrendIcon className="h-3 w-3" />
+            <span>{Math.abs(trend).toFixed(0)}%</span>
+          </div>
+        )}
       </div>
 
-      <Sparkline data={data} color={color} width={140} height={36} />
-
-      <div className="flex justify-between mt-3 text-xs text-muted-foreground">
-        <span>Min: {formatValue(stats.min)}{unit}</span>
-        <span>Max: {formatValue(stats.max)}{unit}</span>
-      </div>
+      {stats && (
+        <>
+          <Sparkline data={data} color={color} width={140} height={36} />
+          <div className="flex justify-between mt-3 text-xs text-muted-foreground">
+            <span>Min: {formatValue(stats.min)}{unit}</span>
+            <span>Max: {formatValue(stats.max)}{unit}</span>
+          </div>
+        </>
+      )}
     </button>
   );
 }

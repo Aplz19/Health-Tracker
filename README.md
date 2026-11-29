@@ -7,7 +7,7 @@ with per-user boundaries underneath.
 
 ## Stack
 
-- Next.js 16.2.10 (App Router/Turbopack), React 19, and TypeScript
+- Next.js 16.4.6 (App Router/Turbopack), React 19, and TypeScript
 - Tailwind 4 with shadcn/Radix UI primitives
 - Supabase Postgres, Auth, RLS, and browser/server clients
 - Installable iOS/web PWA with manifest, icons, and a static-only service worker
@@ -35,7 +35,8 @@ docs/              operational setup notes
    signed-in user server-side. RLS remains the actual per-user security boundary.
 2. `src/lib/client-cache.ts` is a bounded 200-entry TTL/LRU memory cache. Hooks
    seed from it, render cached data immediately, and revalidate in the
-   background. It is cleared on every authenticated-user transition.
+   background. Account changes start a new browser document so pending reads
+   from the previous account cannot write into the next account's cache.
 3. Hooks that must exist unconditionally accept an `enabled` flag and skip
    unused queries. See `useSupplement`.
 4. Mutations update local state/cache after confirmed writes. Food logging now
@@ -529,7 +530,9 @@ do {
     Authorization = "Bearer $env:CRON_SECRET"
   }
   $result | ConvertTo-Json -Compress
-  if ($result.failed -gt 0) { throw "Embedding batch reported failures" }
+  if ($result.failed -gt 0 -or $result.changed -gt 0) {
+    throw "Embedding batch has unresolved foods"
+  }
 } while ($result.has_more)
 ```
 
@@ -540,6 +543,18 @@ an `updated_at` stale-write guard. Responses contain only
 logged or returned. Canonical-field edits clear vector metadata through the SQL
 trigger, making the row eligible again. `npm run generate-embeddings` remains a
 local rehearsal tool when all three privileged keys are intentionally local.
+
+For a traversal that can continue past a page with unresolved foods, send the
+first POST with `?cursor=start`. When `has_more` is true, send the returned
+`next_cursor` as the next request's `cursor`. On PowerShell 7, use
+`Invoke-RestMethod -SkipHttpErrorCheck -StatusCodeVariable status` so a provider
+failure can return HTTP 502 with a usable page of counters and zero writes.
+Check the status and response shape before continuing. Stop on an unexpected
+status or a response missing the page counters or required continuation cursor.
+Record the original input cursor whenever `failed` or `changed` is nonzero.
+`has_more: false` ends traversal only. Replay unresolved pages from their
+original input cursors or repeat a sweep from `cursor=start` before reporting
+the backfill complete.
 
 For an operational rollback after a successful import, stop imports and
 embedding generation, then restore the dated pre-import backup through the
@@ -555,26 +570,58 @@ routine rollback.
 ## Development and verification
 
 ```bash
+npm ci
 npm run dev
 npm run lint
 npm run test:unit
+npm run test:sql
 npm run typecheck
 npm run build
-npm run check        # lint + unit + typecheck + production build
+npm run check        # lint, unit tests, SQL regressions, typecheck and production build
 ```
 
-The complete dependency tree passes `npm audit` with zero advisories. Next and
-`eslint-config-next` are pinned to 16.2.10; npm overrides enforce compatible
-PostCSS/ws security floors.
+`test:sql` exercises the saved meal, workout set and tracked dose migrations
+against isolated PGlite fixture databases. These tests use synthetic users and
+rows and need no Supabase or Vercel credentials.
+
+Next and `eslint-config-next` are pinned to 16.4.6 and Quagga2 to 1.14.1.
+The npm registry reported zero advisories in both `npm audit` and
+`npm audit --omit=dev` for the reviewed lockfile on November 29, 2026.
 
 The React 19 `set-state-in-effect` rule remains an error for components and is
-scoped to warning severity in `src/hooks/**/*.ts`. The current lint run is clean;
-the next bounded data-layer task is still to move legacy hooks to one shared
-cancellable query layer rather than independently recreating that machinery.
+scoped to warning severity in `src/hooks/**/*.ts`. The review's lint run passed
+with warnings, mostly for effect-driven updates in older hooks.
 
 Environment variables live in `.env.local`: Supabase URL/anon key, server-only
 service role, optional OpenAI key, Whoop OAuth, cron secret, and USDA key. Never
 give service-role or OpenAI secrets a `NEXT_PUBLIC_` prefix.
+Username sign-up uses synthetic `@app.local` addresses and requires email
+confirmation to be disabled in the app's Supabase Auth project. Daily summary
+cron also requires a configured `CRON_SECRET` and service-role key. A failed
+summary source read leaves the stored user-day untouched. Newly generated
+summaries use null for unlogged or incomplete nutrient totals. Known zero
+remains numeric zero. Historical summary rows retain their original values
+until they are rebuilt from source.
+
+### Database migrations for this release
+
+Exercise the migrations on a restored or otherwise disposable database before
+rolling out the matching app. Run the migrations after their prerequisites.
+
+| Migration | Prerequisites | Verification |
+| --- | --- | --- |
+| `sql/add_atomic_saved_meal_presets.sql` | Saved-meal preset and food catalog migrations | A user can create and replace a preset they own. A rejected replacement preserves the original items. |
+| `sql/add_workout_set_operations.sql` | Workout sessions, exercise-log cascade and legacy RLS migrations | Creating an exercise in a session creates its first set. Concurrent appends preserve the order and a deletion renumbers the remaining sets. |
+| `sql/add_tracked_item_dose_history.sql` | `sql/add_tracked_items.sql` | Existing tracked amounts and dose counts remain readable. Changing a dose definition preserves historical amounts and counts. |
+| `sql/add_tracked_supplement_onboarding.sql` | `sql/add_tracked_items.sql` | Onboarding writes the selected supplement defaults atomically, and the choices appear on the tracker. |
+
+Coordinate the dose-history migration with the client rollout. It revokes
+direct authenticated writes to `tracked_item_logs`, so a previously loaded
+client must refresh before writing tracked logs. Existing clients can still
+write workout sets directly. Refresh them to move edits onto the atomic RPCs.
+Rolling back application code alone would restore clients that expect direct
+tracked-log writes. Rehearse any database compatibility rollback together with
+the client rollback.
 
 See `docs/VECTOR-SEARCH-SETUP.md`, `NOTES_food_database_plan.md`,
 `NOTES_daily_summary_feature.md`, and `PLAN_multi_user_transition.md` for deeper

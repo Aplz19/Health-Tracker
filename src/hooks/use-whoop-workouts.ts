@@ -15,7 +15,10 @@ export function useWhoopWorkouts() {
     setError(null);
     try {
       const params = new URLSearchParams();
-      if (options?.date) params.set("date", options.date);
+      if (options?.date) {
+        params.set("date", options.date);
+        params.set("timeZone", Intl.DateTimeFormat().resolvedOptions().timeZone);
+      }
       if (options?.unlinkedOnly) params.set("unlinked", "true");
 
       const response = await fetch(`/api/whoop/workouts?${params}`);

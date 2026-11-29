@@ -19,7 +19,8 @@ const MetricDetailSheet = dynamic(
     ),
   { ssr: false }
 );
-import { useAnalytics, TIME_RANGE_OPTIONS, type TimeRange } from "@/hooks/use-analytics";
+import { useAnalytics, useAnalyticsWindow, TIME_RANGE_OPTIONS, type TimeRange } from "@/hooks/use-analytics";
+import { nutritionSeries } from "@/lib/analytics/nutrition";
 import { SUPPLEMENT_METRIC_KEYS } from "@/lib/analytics/config";
 import { useAnalyticsPreferencesContext } from "@/contexts/analytics-preferences-context";
 
@@ -47,6 +48,7 @@ const TIME_RANGES = TIME_RANGE_OPTIONS.map(opt => ({
 
 export function AnalyticsTab() {
   const [timeRange, setTimeRange] = useState<TimeRange>("7d");
+  const analyticsWindow = useAnalyticsWindow(timeRange);
   const [selectedMetric, setSelectedMetric] = useState<MetricConfig | null>(null);
   const { getEnabledMetrics, isLoading: prefsLoading } = useAnalyticsPreferencesContext();
 
@@ -61,36 +63,36 @@ export function AnalyticsTab() {
     [enabledMetrics]
   );
 
-  const { data, isLoading } = useAnalytics(timeRange, enabledSupplementKeys);
+  const { data, isLoading, error, refetch } = useAnalytics(analyticsWindow, enabledSupplementKeys);
 
   // Habit counts for the same window as the charts. Only habits the user has
   // kept in the dashboard (default: all enabled habits) are counted.
-  const { getEnabledHabits } = useHabits();
-  const { isEnabled: isHabitOnDashboard } = useHabitDashboardPreferences();
+  const { getEnabledHabits, isLoading: habitsPrefsLoading } = useHabits();
+  const { isEnabled: isHabitOnDashboard, isLoading: dashboardPrefsLoading } = useHabitDashboardPreferences();
   const dashboardHabits = useMemo(
     () => getEnabledHabits().filter((habit) => isHabitOnDashboard(habit.key)),
     [getEnabledHabits, isHabitOnDashboard]
   );
-  const { entries: habitEntries, isLoading: habitsLoading } = useHabitDashboard(
-    timeRange,
+  const { entries: habitEntries, isLoading: habitsLoading, error: habitsError, refetch: refetchHabits } = useHabitDashboard(
+    analyticsWindow,
     dashboardHabits
   );
 
   // Prepare all metric data
   const allMetricData: Record<string, MetricSeries> = useMemo(() => ({
     // Nutrition - Macros
-    calories: data.nutrition.map(d => ({ date: d.date, value: d.calories })),
-    protein: data.nutrition.map(d => ({ date: d.date, value: d.protein })),
-    carbs: data.nutrition.map(d => ({ date: d.date, value: d.carbs })),
-    fat: data.nutrition.map(d => ({ date: d.date, value: d.fat })),
-    saturatedFat: data.nutrition.map(d => ({ date: d.date, value: d.saturatedFat })),
-    transFat: data.nutrition.map(d => ({ date: d.date, value: d.transFat })),
-    polyunsaturatedFat: data.nutrition.map(d => ({ date: d.date, value: d.polyunsaturatedFat })),
-    monounsaturatedFat: data.nutrition.map(d => ({ date: d.date, value: d.monounsaturatedFat })),
-    fiber: data.nutrition.map(d => ({ date: d.date, value: d.fiber })),
-    sugar: data.nutrition.map(d => ({ date: d.date, value: d.sugar })),
-    addedSugar: data.nutrition.map(d => ({ date: d.date, value: d.addedSugar })),
-    sodium: data.nutrition.map(d => ({ date: d.date, value: d.sodium })),
+    calories: nutritionSeries(data.nutrition, "calories"),
+    protein: nutritionSeries(data.nutrition, "protein"),
+    carbs: nutritionSeries(data.nutrition, "carbs"),
+    fat: nutritionSeries(data.nutrition, "fat"),
+    saturatedFat: nutritionSeries(data.nutrition, "saturatedFat"),
+    transFat: nutritionSeries(data.nutrition, "transFat"),
+    polyunsaturatedFat: nutritionSeries(data.nutrition, "polyunsaturatedFat"),
+    monounsaturatedFat: nutritionSeries(data.nutrition, "monounsaturatedFat"),
+    fiber: nutritionSeries(data.nutrition, "fiber"),
+    sugar: nutritionSeries(data.nutrition, "sugar"),
+    addedSugar: nutritionSeries(data.nutrition, "addedSugar"),
+    sodium: nutritionSeries(data.nutrition, "sodium"),
     // Nutrition - Micronutrients are intentionally not charted; see
     // lib/analytics/config.ts. Track intake via the supplement metrics instead.
     // Whoop
@@ -163,19 +165,29 @@ export function AnalyticsTab() {
         <div className="p-4 space-y-3">
           {/* Habit counts for the selected window, directly under the range
               selector so the denominator the numbers refer to is adjacent. */}
-          <HabitDashboard entries={habitEntries} isLoading={habitsLoading} />
+          <HabitDashboard
+            entries={habitEntries}
+            isLoading={habitsLoading || habitsPrefsLoading || dashboardPrefsLoading}
+            error={habitsError}
+            onRetry={refetchHabits}
+          />
 
           {/* Never let excluded days change the numbers silently. */}
-          {!isLoading && data.excludedNutritionDates.length > 0 && (
+          {!isLoading && !error && data.excludedNutritionDates.length > 0 && (
             <p className="text-xs text-muted-foreground">
               Nutrition excludes {data.excludedNutritionDates.length} day
               {data.excludedNutritionDates.length === 1 ? "" : "s"} marked
-              incomplete.
+              incomplete or estimated.
             </p>
           )}
           {isLoading || prefsLoading ? (
             <div className="text-center text-sm text-muted-foreground py-12">
               Loading analytics...
+            </div>
+          ) : error ? (
+            <div className="py-12 text-center text-sm">
+              <p role="alert">Could not load analytics.</p>
+              <button type="button" onClick={refetch} className="mt-2 underline">Try again</button>
             </div>
           ) : enabledMetrics.length === 0 ? (
             <div className="text-center text-sm text-muted-foreground py-12">
@@ -233,6 +245,9 @@ export function AnalyticsTab() {
           decimals={selectedMetric.decimals}
           timeRange={timeRange}
           onTimeRangeChange={setTimeRange}
+          isLoading={isLoading}
+          error={error}
+          onRetry={refetch}
         />
       )}
     </div>

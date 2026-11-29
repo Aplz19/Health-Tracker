@@ -14,6 +14,15 @@
  */
 
 export const SUMMARY_TIME_ZONE = "America/Chicago";
+export const MAX_DATE_RANGE_DAYS = 10_000;
+
+export function isCalendarDate(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith("0000")) {
+    return false;
+  }
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
 
 /** Calendar date (YYYY-MM-DD) in `timeZone` at instant `at`. */
 export function localDateString(at: Date, timeZone: string = SUMMARY_TIME_ZONE): string {
@@ -28,8 +37,7 @@ export function localDateString(at: Date, timeZone: string = SUMMARY_TIME_ZONE):
 
 /** Shift a YYYY-MM-DD string by whole days. */
 export function addDays(date: string, days: number): string {
-  const [year, month, day] = date.split("-").map(Number);
-  const shifted = new Date(Date.UTC(year, month - 1, day));
+  const shifted = new Date(`${date}T00:00:00.000Z`);
   shifted.setUTCDate(shifted.getUTCDate() + days);
   return shifted.toISOString().slice(0, 10);
 }
@@ -47,11 +55,12 @@ export function previousLocalDate(
 
 /** Inclusive YYYY-MM-DD list from `from` to `to`. Empty when `from` > `to`. */
 export function dateRange(from: string, to: string): string[] {
+  if (!isCalendarDate(from) || !isCalendarDate(to)) throw new RangeError("Expected valid YYYY-MM-DD dates");
+  if (from > to) return [];
   const dates: string[] = [];
-  for (let date = from; date <= to; date = addDays(date, 1)) {
+  for (let date = from; ; date = addDays(date, 1)) {
     dates.push(date);
-    // Guard against a malformed bound spinning forever.
-    if (dates.length > 10000) throw new Error(`dateRange ${from}..${to} too large`);
+    if (dates.length > MAX_DATE_RANGE_DAYS) throw new RangeError(`Date range exceeds ${MAX_DATE_RANGE_DAYS} days`);
+    if (date === to) return dates;
   }
-  return dates;
 }

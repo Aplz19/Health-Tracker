@@ -4,6 +4,7 @@ import { useState, useEffect } from "react";
 import { Loader2, CheckCircle2, XCircle, RefreshCw, Link, Unlink, History } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
+import { disconnectWhoop } from "@/lib/whoop/disconnect-client";
 import { Separator } from "@/components/ui/separator";
 import {
   Select,
@@ -80,10 +81,10 @@ export function WhoopSettings() {
   const handleDisconnect = async () => {
     setIsDisconnecting(true);
     try {
-      await fetch("/api/whoop/disconnect", { method: "POST" });
+      await disconnectWhoop();
       setStatus({ connected: false });
     } catch {
-      // Error handling
+      setStatus((current) => current && { ...current, error: "Could not disconnect WHOOP. Try again." });
     } finally {
       setIsDisconnecting(false);
     }
@@ -160,6 +161,8 @@ export function WhoopSettings() {
             )}
           </div>
 
+          {status?.error && <p role="alert" className="text-sm text-destructive">{status.error}</p>}
+
           {status?.connected ? (
             <div className="space-y-6">
               <div className="flex flex-wrap gap-2">
@@ -167,7 +170,7 @@ export function WhoopSettings() {
                   variant="outline"
                   size="sm"
                   onClick={handleSync}
-                  disabled={isSyncing}
+                  disabled={isSyncing || isDisconnecting}
                 >
                   {isSyncing ? (
                     <Loader2 className="h-4 w-4 mr-2 animate-spin" />
@@ -180,7 +183,7 @@ export function WhoopSettings() {
                   variant="outline"
                   size="sm"
                   onClick={handleDisconnect}
-                  disabled={isDisconnecting}
+                  disabled={isDisconnecting || isSyncing}
                   className="text-destructive hover:text-destructive"
                 >
                   {isDisconnecting ? (

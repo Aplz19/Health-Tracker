@@ -50,7 +50,7 @@ export function useWorkoutSessions(date: string) {
   }, [date, cacheKey, setSessions]);
 
   // Create a new workout session for the date
-  const startSession = async (name?: string, startTime?: string): Promise<WorkoutSession> => {
+  const startSession = async (name?: string, startTime: string | null = null): Promise<WorkoutSession> => {
     setError(null);
     try {
       const { data: { session } } = await supabase.auth.getSession();
@@ -63,7 +63,7 @@ export function useWorkoutSessions(date: string) {
           user_id: user.id,
           date,
           notes: name || null,
-          start_time: startTime || new Date().toISOString(),
+          start_time: startTime,
         })
         .select()
         .single();

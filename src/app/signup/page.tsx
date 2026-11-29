@@ -1,7 +1,6 @@
 "use client";
 
 import { useState } from "react";
-import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { UserPlus, User, Lock } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -17,7 +16,6 @@ export default function SignupPage() {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [error, setError] = useState("");
   const [isLoading, setIsLoading] = useState(false);
-  const router = useRouter();
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -49,7 +47,7 @@ export default function SignupPage() {
     try {
       const email = toEmail(username);
 
-      const { error } = await supabase.auth.signUp({
+      const { data, error } = await supabase.auth.signUp({
         email,
         password,
       });
@@ -61,20 +59,10 @@ export default function SignupPage() {
         } else {
           setError(error.message);
         }
+      } else if (data.session) {
+        window.location.replace("/");
       } else {
-        // Auto sign in after signup
-        const { error: signInError } = await supabase.auth.signInWithPassword({
-          email,
-          password,
-        });
-
-        if (signInError) {
-          setError("Account created! Please sign in.");
-          router.push("/login");
-        } else {
-          router.push("/");
-          router.refresh();
-        }
+        setError("Sign-up did not start a session. Contact support if you cannot sign in with this username.");
       }
     } catch {
       setError("Something went wrong");

@@ -1,6 +1,8 @@
 "use client";
 
-import { useState, useMemo } from "react";
+import { getUnitDisplayName, getUnitShortLabel, parseAllServingSizes } from "@/lib/food/serving";
+
+import { useState, useMemo, useRef } from "react";
 import { Search, ArrowLeft, Database, Globe2, Loader2, ScanBarcode, Plus, Star, Pencil, Trash2 } from "lucide-react";
 import {
   Dialog,
@@ -58,158 +60,6 @@ function addRecentFoodId(foodId: string): void {
   } catch {
     // Ignore localStorage errors
   }
-}
-
-interface ParsedServing {
-  amount: number;
-  unit: string;
-  gramsPerUnit: number; // How many grams per 1 of this unit
-}
-
-// Weight/volume units and their conversion to grams (or ml for liquids)
-const UNIT_TO_GRAMS: Record<string, number> = {
-  g: 1,
-  gram: 1,
-  grams: 1,
-  oz: 28.35,
-  ounce: 28.35,
-  ounces: 28.35,
-  lb: 453.6,
-  lbs: 453.6,
-  pound: 453.6,
-  pounds: 453.6,
-  kg: 1000,
-  ml: 1, // Treat ml as grams (water density)
-  l: 1000,
-  liter: 1000,
-  liters: 1000,
-};
-
-// Units we support for custom tracking (weight/volume only)
-const TRACKABLE_UNITS = ['g', 'gram', 'grams', 'oz', 'ounce', 'ounces', 'lb', 'lbs', 'pound', 'pounds', 'kg', 'ml', 'l', 'liter', 'liters'];
-
-// Normalize unit to canonical form (e.g., "grams" -> "g", "ounces" -> "oz")
-function normalizeUnit(unit: string): string {
-  const normalized = unit.toLowerCase().replace(/s$/, '');
-  const canonicalMap: Record<string, string> = {
-    gram: 'g',
-    ounce: 'oz',
-    pound: 'lb',
-    liter: 'l',
-  };
-  return canonicalMap[normalized] || normalized;
-}
-
-// Parse serving size to find ALL trackable weight/volume units
-function parseAllServingSizes(servingSize: string, servingSizeGrams: number | null): ParsedServing[] {
-  const lowerServing = servingSize.toLowerCase();
-  const results: ParsedServing[] = [];
-  const foundUnits = new Set<string>(); // Track canonical units to avoid duplicates
-
-  // Try to find all weight/volume units in the string
-  // Patterns: "100g", "5 oz", "16 grams", "(16g)", "100 ml"
-  for (const unit of TRACKABLE_UNITS) {
-    // Match number followed by unit (with optional space)
-    const regex = new RegExp(`(\\d+(?:\\.\\d+)?)\\s*${unit}(?:\\s|\\)|$|,)`, 'i');
-    const match = lowerServing.match(regex);
-    if (match) {
-      const canonicalUnit = normalizeUnit(unit);
-      // Skip if we already found this unit type (e.g., don't add both "g" and "grams")
-      if (foundUnits.has(canonicalUnit)) continue;
-      foundUnits.add(canonicalUnit);
-
-      const amount = parseFloat(match[1]);
-      const gramsPerUnit = UNIT_TO_GRAMS[unit] || 1;
-      results.push({
-        amount,
-        unit: canonicalUnit,
-        gramsPerUnit,
-      });
-    }
-  }
-
-  // If no units found but we have serving_size_grams, offer grams option
-  if (results.length === 0 && servingSizeGrams && servingSizeGrams > 0) {
-    results.push({
-      amount: servingSizeGrams,
-      unit: 'g',
-      gramsPerUnit: 1,
-    });
-    foundUnits.add('g');
-  }
-
-  // Auto-add complementary units for convenience
-  // If we have grams but not ounces, add ounces
-  if (foundUnits.has('g') && !foundUnits.has('oz')) {
-    const gramsEntry = results.find(r => r.unit === 'g');
-    if (gramsEntry) {
-      const ozAmount = Math.round((gramsEntry.amount / 28.35) * 100) / 100;
-      results.push({
-        amount: ozAmount,
-        unit: 'oz',
-        gramsPerUnit: 28.35,
-      });
-    }
-  }
-  // If we have ounces but not grams, add grams
-  if (foundUnits.has('oz') && !foundUnits.has('g')) {
-    const ozEntry = results.find(r => r.unit === 'oz');
-    if (ozEntry) {
-      const gramsAmount = Math.round(ozEntry.amount * 28.35);
-      results.push({
-        amount: gramsAmount,
-        unit: 'g',
-        gramsPerUnit: 1,
-      });
-    }
-  }
-  // If we have ml but not grams, add grams (for liquids, roughly equivalent)
-  if (foundUnits.has('ml') && !foundUnits.has('g')) {
-    const mlEntry = results.find(r => r.unit === 'ml');
-    if (mlEntry) {
-      results.push({
-        amount: mlEntry.amount,
-        unit: 'g',
-        gramsPerUnit: 1,
-      });
-    }
-  }
-
-  return results;
-}
-
-// Get display name for unit
-function getUnitDisplayName(unit: string): string {
-  const unitNames: Record<string, string> = {
-    g: "Grams",
-    gram: "Grams",
-    oz: "Ounces",
-    ounce: "Ounces",
-    lb: "Pounds",
-    pound: "Pounds",
-    kg: "Kilograms",
-    ml: "Milliliters",
-    l: "Liters",
-    liter: "Liters",
-  };
-  return unitNames[unit] || unit.charAt(0).toUpperCase() + unit.slice(1);
-}
-
-// Get short unit label for display
-function getUnitShortLabel(unit: string): string {
-  const labels: Record<string, string> = {
-    g: "g",
-    gram: "g",
-    oz: "oz",
-    ounce: "oz",
-    lb: "lb",
-    pound: "lb",
-    kg: "kg",
-    ml: "ml",
-    l: "L",
-    liter: "L",
-  };
-  return labels[unit] || unit;
 }
 
 type UnitType = "serving" | "custom";
@@ -556,22 +406,7 @@ export function FoodPickerDialog({
   const parsedServing = parsedServings[currentUnitIndex] || null;
   const customUnitLabel = parsedServing ? getUnitShortLabel(parsedServing.unit) : "";
 
-  // Calculate the effective servings multiplier
-  const getServingsMultiplier = (): number => {
-    if (unit === "serving") {
-      return amount;
-    } else if (unit === "custom" && parsedServing && selectedFood?.serving_size_grams) {
-      // Convert user's amount to grams, then divide by serving grams
-      const userGrams = amount * parsedServing.gramsPerUnit;
-      return userGrams / selectedFood.serving_size_grams;
-    } else if (unit === "custom" && parsedServing) {
-      // Fallback: simple ratio based on parsed amount
-      return amount / parsedServing.amount;
-    }
-    return amount;
-  };
-
-  const multiplier = getServingsMultiplier();
+  const multiplier = unit === "custom" && parsedServing ? amount / parsedServing.amount : amount;
 
   const handleSelectFood = (food: SelectedFood) => {
     setSelectedFood(food);
@@ -623,6 +458,7 @@ export function FoodPickerDialog({
   };
 
   const handleClose = (open: boolean) => {
+    if (!open && savedMealPending.current) return;
     if (!open) {
       setSearchQuery("");
       setSelectedFood(null);
@@ -635,8 +471,10 @@ export function FoodPickerDialog({
     onOpenChange(open);
   };
 
+  const savedMealPending = useRef(false);
   const handleSelectSavedMeal = async (preset: SavedMealPresetWithItems) => {
-    if (onSelectSavedMeal) {
+    if (onSelectSavedMeal && !isSaving && !savedMealPending.current) {
+      savedMealPending.current = true;
       setIsSaving(true);
       setActionError(null);
       try {
@@ -646,6 +484,7 @@ export function FoodPickerDialog({
       } catch (error) {
         setActionError(error instanceof Error ? error.message : "Could not add saved meal");
       } finally {
+        savedMealPending.current = false;
         setIsSaving(false);
       }
     }

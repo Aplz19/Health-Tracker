@@ -1,5 +1,7 @@
-const CACHE_NAME = "health-tracker-static-v2";
+const CACHE_NAME = "health-tracker-static-v3";
+const OLD_CACHES = new Set(["health-tracker-v1", "health-tracker-static-v2"]);
 const PRECACHE_ASSETS = ["/manifest.json", "/icon-192.png", "/icon-512.png"];
+const STATIC_ASSETS = new Set([...PRECACHE_ASSETS, "/apple-touch-icon.png", "/favicon.ico"]);
 
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(PRECACHE_ASSETS)));
@@ -7,18 +9,16 @@ self.addEventListener("install", (event) => {
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches.keys().then((names) =>
-      Promise.all(names.filter((name) => name !== CACHE_NAME).map((name) => caches.delete(name)))
-    )
+    caches.keys()
+      .then((names) => Promise.all(names.filter((name) => OLD_CACHES.has(name)).map((name) => caches.delete(name))))
+      .then(() => self.clients.claim())
   );
-  self.clients.claim();
 });
 
 function isStaticAsset(url) {
   return (
     url.pathname.startsWith("/_next/static/") ||
-    url.pathname === "/manifest.json" ||
-    /\.(?:png|svg|webp|ico|woff2?)$/i.test(url.pathname)
+    STATIC_ASSETS.has(url.pathname)
   );
 }
 
@@ -34,17 +34,15 @@ self.addEventListener("fetch", (event) => {
   if (request.mode === "navigate" || url.pathname.startsWith("/api/")) return;
   if (!isStaticAsset(url)) return;
 
-  event.respondWith(
-    caches.match(request).then((cached) => {
-      const network = fetch(request).then((response) => {
-        if (response.ok && response.type === "basic") {
-          event.waitUntil(
-            caches.open(CACHE_NAME).then((cache) => cache.put(request, response.clone()))
-          );
-        }
-        return response;
-      });
-      return cached || network;
-    })
-  );
+  const cache = caches.open(CACHE_NAME).catch(() => null);
+  const network = fetch(request);
+  event.waitUntil(network.then(async (response) => {
+    if (!response.ok || response.type !== "basic") return;
+    const copy = response.clone();
+    await (await cache)?.put(request, copy);
+  }).catch(() => {}));
+  event.respondWith(cache
+    .then((store) => store?.match(request))
+    .catch(() => undefined)
+    .then((cached) => cached ?? network));
 });

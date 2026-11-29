@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createHash } from "node:crypto";
 import { lookupBarcode, type BarcodeResult } from "@/lib/openfoodfacts/client";
-import { normalizeFood } from "@/lib/food/client-food";
+import { findStoredBarcodeFood } from "@/lib/openfoodfacts/stored-barcode";
+import { FOOD_CLIENT_COLUMNS, FOOD_CLIENT_V2_COLUMNS, normalizeFood } from "@/lib/food/client-food";
 import { getRequestSupabase } from "@/lib/supabase/request";
 import { getRequiredServerSupabase } from "@/lib/supabase/server";
 
@@ -84,22 +85,16 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const lookup = await lookupBarcode(barcode);
-    if (!lookup.found || !lookup.food) {
-      return NextResponse.json({ error: lookup.error || "Product not found" }, { status: 404 });
-    }
-
-    const { data: existing } = await admin
-      .from("foods")
-      .select("*")
-      .eq("source", "openfoodfacts")
-      .eq("barcode", barcode)
-      .order("created_at", { ascending: false })
-      .limit(1)
-      .maybeSingle();
-
-    let row = existing;
+    let row = await findStoredBarcodeFood(admin, barcode);
     if (!row) {
+      const lookup = await lookupBarcode(barcode);
+      if (!lookup.found || !lookup.food) {
+        return NextResponse.json(
+          { error: lookup.error || "Product not found", code: lookup.code },
+          { status: lookup.code === "insufficient_nutrition" ? 422 : 404 },
+        );
+      }
+
       const food = lookup.food;
       const legacyInput = {
         name: food.name,
@@ -142,27 +137,20 @@ export async function POST(request: NextRequest) {
         verified_at: new Date().toISOString(),
       };
 
-      let insert = await admin.from("foods").insert(v2Input).select("*").single();
+      let insert = await admin.from("foods").insert(v2Input).select(FOOD_CLIENT_V2_COLUMNS).single();
       if (insert.error?.code === "PGRST204" || insert.error?.code === "42703") {
         // Legacy schema compatibility before the staged catalog migration.
-        insert = await admin.from("foods").insert(legacyInput).select("*").single();
+        insert = await admin.from("foods").insert(legacyInput).select(FOOD_CLIENT_COLUMNS).single();
       }
       if (insert.error) {
         if (insert.error.code === "23505") {
-          const duplicate = await admin
-            .from("foods")
-            .select("*")
-            .eq("source", "openfoodfacts")
-            .eq("barcode", barcode)
-            .limit(1)
-            .single();
-          if (duplicate.error) throw duplicate.error;
-          row = duplicate.data;
+          row = await findStoredBarcodeFood(admin, barcode);
+          if (!row) throw insert.error;
         } else {
           throw insert.error;
         }
       } else {
-        row = insert.data;
+        row = normalizeFood(insert.data as unknown as Parameters<typeof normalizeFood>[0]);
       }
     }
 
@@ -172,7 +160,7 @@ export async function POST(request: NextRequest) {
     );
     if (libraryError) throw libraryError;
 
-    return NextResponse.json({ food: normalizeFood(row) });
+    return NextResponse.json({ food: row });
   } catch (error) {
     console.error("Barcode persistence failed", error);
     return NextResponse.json({ error: "Could not save barcode food" }, { status: 502 });

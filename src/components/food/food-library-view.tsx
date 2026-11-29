@@ -384,6 +384,7 @@ export function FoodLibraryView({
         <BarcodeScanner
           open
           onClose={() => setScannerOpen(false)}
+          onCreateFood={() => { setScannerOpen(false); onAddFood(); }}
           onFoodFound={handleFoodFound}
         />
       )}

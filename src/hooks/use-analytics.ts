@@ -3,14 +3,17 @@
 import { useState, useEffect, useCallback } from "react";
 import { readWhoopDays } from "@/lib/whoop/stored-days";
 import { supabase } from "@/lib/supabase/client";
-import { getCached, hasCached, setCached } from "@/lib/client-cache";
-import { SUPPLEMENT_METRIC_TABLES } from "@/lib/analytics/config";
+import { useAuth } from "@/contexts/auth-context";
+import { useAnalyticsQuery } from "@/hooks/use-analytics-query";
+import { readPages } from "@/lib/supabase/read-pages";
+import { aggregateNutrition, type DailyNutrition } from "@/lib/analytics/nutrition";
+import { addDays } from "@/lib/daily-summary/date";
+import { isMissingNutritionQuality, isMissingTable } from "@/lib/daily-summary/source-errors";
 import type {
   ExerciseSet,
-  Food,
   TreadmillSession,
 } from "@/lib/supabase/types";
-import { format, subDays, startOfDay } from "date-fns";
+import { format } from "date-fns";
 
 export type TimeRange = "7d" | "30d" | "90d";
 
@@ -22,27 +25,6 @@ export const TIME_RANGE_OPTIONS: { value: TimeRange; label: string }[] = [
   { value: "30d", label: "30D" },
   { value: "90d", label: "90D" },
 ];
-
-export interface DailyNutrition {
-  date: string;
-  calories: number;
-  protein: number;
-  carbs: number;
-  fat: number;
-  saturatedFat: number;
-  transFat: number;
-  polyunsaturatedFat: number;
-  monounsaturatedFat: number;
-  sodium: number;
-  fiber: number;
-  sugar: number;
-  addedSugar: number;
-  vitaminA: number;
-  vitaminC: number;
-  vitaminD: number;
-  calcium: number;
-  iron: number;
-}
 
 export interface DailyWhoop {
   date: string;
@@ -100,14 +82,6 @@ export interface AnalyticsData {
   cardio: DailyCardio[];
 }
 
-export interface MetricStats {
-  current: number;
-  average: number;
-  min: number;
-  max: number;
-  trend: number; // percentage change from previous period
-}
-
 function getDaysForRange(range: TimeRange): number {
   switch (range) {
     case "7d": return 7;
@@ -127,19 +101,30 @@ function getDaysForRange(range: TimeRange): number {
  *
  * Exported so the habit dashboard uses exactly the same window as the charts.
  */
-export function getAnalyticsWindow(range: TimeRange): {
+export interface AnalyticsWindow {
   days: number;
-  lastCompleteDay: Date;
   startDate: string;
   endDate: string;
-} {
+}
+
+export function useAnalyticsWindow(range: TimeRange): AnalyticsWindow {
+  const [today, setToday] = useState(() => format(new Date(), "yyyy-MM-dd"));
+  useEffect(() => {
+    const refreshDate = () => setToday(format(new Date(), "yyyy-MM-dd"));
+    const timer = window.setInterval(refreshDate, 30_000);
+    window.addEventListener("focus", refreshDate);
+    document.addEventListener("visibilitychange", refreshDate);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refreshDate);
+      document.removeEventListener("visibilitychange", refreshDate);
+    };
+  }, []);
   const days = getDaysForRange(range);
-  const lastCompleteDay = subDays(startOfDay(new Date()), 1);
   return {
     days,
-    lastCompleteDay,
-    startDate: format(subDays(lastCompleteDay, days - 1), "yyyy-MM-dd"),
-    endDate: format(lastCompleteDay, "yyyy-MM-dd"),
+    startDate: addDays(today, -days),
+    endDate: addDays(today, -1),
   };
 }
 
@@ -153,38 +138,6 @@ const EMPTY_ANALYTICS: AnalyticsData = {
   cardio: [],
 };
 
-type AnalyticsFood = Pick<
-  Food,
-  | "calories"
-  | "protein"
-  | "total_carbohydrates"
-  | "total_fat"
-  | "saturated_fat"
-  | "trans_fat"
-  | "polyunsaturated_fat"
-  | "monounsaturated_fat"
-  | "sodium"
-  | "fiber"
-  | "sugar"
-  | "added_sugar"
-  | "vitamin_a"
-  | "vitamin_c"
-  | "vitamin_d"
-  | "calcium"
-  | "iron"
->;
-
-interface AnalyticsFoodLog {
-  date: string;
-  servings: number;
-  food: AnalyticsFood | null;
-}
-
-interface AnalyticsCreatineLog {
-  date: string;
-  amount: number;
-}
-
 interface AnalyticsExerciseLog {
   date: string;
   exercise_sets: Array<Pick<ExerciseSet, "reps" | "weight" | "is_warmup">> | null;
@@ -193,7 +146,7 @@ interface AnalyticsExerciseLog {
 type AnalyticsCardioLog = Pick<TreadmillSession, "date" | "duration_minutes">;
 
 export function useAnalytics(
-  range: TimeRange = "7d",
+  { startDate, endDate }: AnalyticsWindow,
   /**
    * Supplement metric keys to fetch (e.g. ["creatine", "d3"]). Each costs one
    * query, so callers pass only what the user has enabled — the repo's
@@ -201,322 +154,180 @@ export function useAnalytics(
    */
   supplementKeys: string[] = []
 ) {
-  // Sorted + joined so the key is stable regardless of argument order, and so
-  // changing the enabled set busts the cache rather than serving a stale shape.
+  const { user } = useAuth();
+  const userId = user?.id;
   const supplementCacheKey = [...supplementKeys].sort().join(",");
-  const cacheKey = `analytics:${range}:${supplementCacheKey}`;
-  const [data, setData] = useState<AnalyticsData>(
-    () => getCached<AnalyticsData>(cacheKey) ?? EMPTY_ANALYTICS
-  );
-  const [isLoading, setIsLoading] = useState(() => !hasCached(cacheKey));
-
-  const fetchData = useCallback(async () => {
-    if (!hasCached(cacheKey)) setIsLoading(true);
-    const { days, lastCompleteDay, startDate, endDate } = getAnalyticsWindow(range);
-
-    try {
-      // These datasets are independent; fetching them together cuts analytics
-      // startup from five network round trips in series to one parallel round.
-      const [
-        { data: foodLogs },
-        whoopData,
-        { data: exerciseLogs },
-        { data: cardioLogs },
-      ] = await Promise.all([
-        supabase.from("food_logs").select(`
+  const cacheKey = userId ? `analytics:${userId}:${startDate}:${endDate}:${supplementCacheKey}` : null;
+  const fetchData = useCallback(async (signal: AbortSignal): Promise<AnalyticsData> => {
+    if (!userId) throw new Error("Not authenticated");
+    const requestedSupplements = supplementCacheKey ? supplementCacheKey.split(",") : [];
+    // These datasets are independent; fetching them together cuts analytics
+    // startup from five network round trips in series to one parallel round.
+    const [
+      foodLogs,
+      whoopData,
+      exerciseLogs,
+      cardioLogs,
+    ] = await Promise.all([
+      readPages("food logs", (from, to) => supabase.from("food_logs").select(`
+        date,
+        servings,
+        food:foods (
+          calories,
+          protein,
+          total_carbohydrates,
+          total_fat,
+          saturated_fat,
+          trans_fat,
+          polyunsaturated_fat,
+          monounsaturated_fat,
+          sodium,
+          fiber,
+          sugar,
+          added_sugar,
+          vitamin_a,
+          vitamin_c,
+          vitamin_d,
+          calcium,
+          iron
+        )
+      `).eq("user_id", userId).gte("date", startDate).lte("date", endDate).order("id").range(from, to).abortSignal(signal)),
+      readWhoopDays(supabase, startDate, endDate, userId),
+      readPages("exercise logs", (from, to) => supabase
+        .from("exercise_logs")
+        .select(`
+          id,
           date,
-          servings,
-          food:foods (
-            calories,
-            protein,
-            total_carbohydrates,
-            total_fat,
-            saturated_fat,
-            trans_fat,
-            polyunsaturated_fat,
-            monounsaturated_fat,
-            sodium,
-            fiber,
-            sugar,
-            added_sugar,
-            vitamin_a,
-            vitamin_c,
-            vitamin_d,
-            calcium,
-            iron
+          exercise_sets (
+            reps,
+            weight,
+            is_warmup
           )
-        `).gte("date", startDate).lte("date", endDate),
-        readWhoopDays(supabase, startDate, endDate),
-        supabase
-          .from("exercise_logs")
-          .select(`
-            id,
-            date,
-            exercise_sets (
-              reps,
-              weight,
-              is_warmup
-            )
-          `)
-          .gte("date", startDate)
-          .lte("date", endDate),
-        supabase
-          .from("treadmill_sessions")
-          .select("date, duration_minutes")
-          .gte("date", startDate)
-          .lte("date", endDate),
-      ]);
+        `)
+        .eq("user_id", userId).gte("date", startDate).lte("date", endDate).order("id").range(from, to).abortSignal(signal)),
+      readPages("treadmill sessions", (from, to) => supabase
+        .from("treadmill_sessions")
+        .select("date, duration_minutes")
+        .eq("user_id", userId).gte("date", startDate).lte("date", endDate).order("id").range(from, to).abortSignal(signal)),
+    ]);
 
-      // Aggregate nutrition by date
-      const nutritionByDate: Record<string, DailyNutrition> = {};
-      (foodLogs as AnalyticsFoodLog[] | null)?.forEach((log) => {
-        const date = log.date;
-        if (!nutritionByDate[date]) {
-          nutritionByDate[date] = {
-            date,
-            calories: 0,
-            protein: 0,
-            carbs: 0,
-            fat: 0,
-            saturatedFat: 0,
-            transFat: 0,
-            polyunsaturatedFat: 0,
-            monounsaturatedFat: 0,
-            sodium: 0,
-            fiber: 0,
-            sugar: 0,
-            addedSugar: 0,
-            vitaminA: 0,
-            vitaminC: 0,
-            vitaminD: 0,
-            calcium: 0,
-            iron: 0,
-          };
-        }
-        const multiplier = log.servings;
-        const f = log.food;
-        if (!f) return;
-        nutritionByDate[date].calories += (f.calories || 0) * multiplier;
-        nutritionByDate[date].protein += (f.protein || 0) * multiplier;
-        nutritionByDate[date].carbs += (f.total_carbohydrates || 0) * multiplier;
-        nutritionByDate[date].fat += (f.total_fat || 0) * multiplier;
-        nutritionByDate[date].saturatedFat += (f.saturated_fat || 0) * multiplier;
-        nutritionByDate[date].transFat += (f.trans_fat || 0) * multiplier;
-        nutritionByDate[date].polyunsaturatedFat += (f.polyunsaturated_fat || 0) * multiplier;
-        nutritionByDate[date].monounsaturatedFat += (f.monounsaturated_fat || 0) * multiplier;
-        nutritionByDate[date].sodium += (f.sodium || 0) * multiplier;
-        nutritionByDate[date].fiber += (f.fiber || 0) * multiplier;
-        nutritionByDate[date].sugar += (f.sugar || 0) * multiplier;
-        nutritionByDate[date].addedSugar += (f.added_sugar || 0) * multiplier;
-        nutritionByDate[date].vitaminA += (f.vitamin_a || 0) * multiplier;
-        nutritionByDate[date].vitaminC += (f.vitamin_c || 0) * multiplier;
-        nutritionByDate[date].vitaminD += (f.vitamin_d || 0) * multiplier;
-        nutritionByDate[date].calcium += (f.calcium || 0) * multiplier;
-        nutritionByDate[date].iron += (f.iron || 0) * multiplier;
-      });
+    const whoop: DailyWhoop[] = whoopData.map((d) => ({
+      date: d.date,
+      recovery: d.recovery_score,
+      hrv: d.hrv_rmssd,
+      rhr: d.resting_heart_rate,
+      sleepScore: d.sleep_score,
+      sleepDuration: d.sleep_duration_minutes,
+      strain: d.strain_score,
+      spo2: d.spo2_percentage,
+      skinTemp: d.skin_temp_celsius,
+      kilojoules: d.kilojoules,
+      avgHeartRate: d.avg_heart_rate,
+      maxHeartRate: d.max_heart_rate,
+    })) || [];
 
-      const whoop: DailyWhoop[] = whoopData.map((d) => ({
-        date: d.date,
-        recovery: d.recovery_score,
-        hrv: d.hrv_rmssd,
-        rhr: d.resting_heart_rate,
-        sleepScore: d.sleep_score,
-        sleepDuration: d.sleep_duration_minutes,
-        strain: d.strain_score,
-        spo2: d.spo2_percentage,
-        skinTemp: d.skin_temp_celsius,
-        kilojoules: d.kilojoules,
-        avgHeartRate: d.avg_heart_rate,
-        maxHeartRate: d.max_heart_rate,
-      })) || [];
-
-      // Supplements: one query per requested supplement table, in parallel.
-      // Only the supplements whose analytics metric is enabled are fetched, so
-      // this stays cheap (and is skipped entirely when none are enabled).
-      // One query across every tracked item (supplements and medications),
-      // replacing one query per legacy *_logs table. Grouped by the item's
-      // legacy_key where it has one, so existing metric keys keep working,
-      // and by name for user-created items.
-      const supplements: Record<string, DailySupplementAmount[]> = {};
-      if (supplementKeys.length > 0) {
-        const { data } = await supabase
-          .from("tracked_item_logs")
-          .select("date, amount, item:user_tracked_items ( name, legacy_key )")
-          .gte("date", startDate)
-          .lte("date", endDate)
-          .order("date", { ascending: true });
-
-        type ItemJoin = { name: string; legacy_key: string | null };
-        const wanted = new Set(supplementKeys);
-        (data as unknown as Array<{
-          date: string;
-          amount: number;
-          item: ItemJoin | ItemJoin[] | null;
-        }> | null)?.forEach((row) => {
-          // PostgREST types a to-one embed as an array.
-          const item = Array.isArray(row.item) ? row.item[0] ?? null : row.item;
-          if (!item) return;
-          const key = item.legacy_key ?? item.name;
-          if (!wanted.has(key)) return;
-          (supplements[key] ??= []).push({ date: row.date, amount: row.amount });
-        });
-
-        // Guarantee a (possibly empty) series for everything requested.
-        supplementKeys.forEach((key) => {
-          supplements[key] ??= [];
-        });
-      }
-
-      // Kept so existing consumers of `creatine` keep working.
-      const creatine: DailyCreatine[] = supplements.creatine ?? [];
-
-      // Aggregate exercise by date
-      const exerciseByDate: Record<string, DailyExercise> = {};
-      (exerciseLogs as AnalyticsExerciseLog[] | null)?.forEach((log) => {
-        const date = log.date;
-        if (!exerciseByDate[date]) {
-          exerciseByDate[date] = { date, workouts: 0, totalSets: 0, totalVolume: 0 };
-        }
-        exerciseByDate[date].workouts += 1;
-        log.exercise_sets?.forEach((set) => {
-          if (!set.is_warmup) {
-            exerciseByDate[date].totalSets += 1;
-            exerciseByDate[date].totalVolume += (set.reps || 0) * (set.weight || 0);
-          }
-        });
-      });
-
-      // Aggregate cardio by date
-      const cardioByDate: Record<string, DailyCardio> = {};
-      (cardioLogs as AnalyticsCardioLog[] | null)?.forEach((log) => {
-        const date = log.date;
-        if (!cardioByDate[date]) {
-          cardioByDate[date] = { date, sessions: 0, totalMinutes: 0 };
-        }
-        cardioByDate[date].sessions += 1;
-        cardioByDate[date].totalMinutes += log.duration_minutes || 0;
-      });
-
-      // Fill in missing dates with zeros for nutrition
-      // Same window as the query above: ends on the last COMPLETE day, never
-      // today, so the series and the averages cannot disagree.
-      const allDates: string[] = [];
-      for (let i = days - 1; i >= 0; i--) {
-        allDates.push(format(subDays(lastCompleteDay, i), "yyyy-MM-dd"));
-      }
-
-      // Days the user marked as not-accurately-tracked. Their nutrition is
-      // dropped from every nutrition series: a partially-logged day looks like
-      // a genuine low-calorie day and would quietly drag averages and
-      // correlations. Only nutrition is affected — sleep, recovery and workout
-      // data for the same day are still real and stay in.
-      const excludedNutritionDates: string[] = [];
-      const { data: flaggedDays } = await supabase
-        .from("daily_notes")
-        .select("date, nutrition_quality")
+    // Supplements: one query per requested supplement table, in parallel.
+    // Only the supplements whose analytics metric is enabled are fetched, so
+    // this stays cheap (and is skipped entirely when none are enabled).
+    // One query across every tracked item (supplements and medications),
+    // replacing one query per legacy *_logs table. Grouped by the item's
+    // legacy_key where it has one, so existing metric keys keep working,
+    // and by name for user-created items.
+    const supplements: Record<string, DailySupplementAmount[]> = {};
+    if (requestedSupplements.length > 0) {
+      const data = await readPages("tracked item logs", (from, to) => supabase
+        .from("tracked_item_logs")
+        .select("date, amount, item:user_tracked_items ( name, legacy_key )")
+        .eq("user_id", userId)
         .gte("date", startDate)
         .lte("date", endDate)
-        .not("nutrition_quality", "is", null);
+        .order("date").order("id").range(from, to).abortSignal(signal));
 
-      const excluded = new Set<string>();
-      (flaggedDays ?? []).forEach((row: { date: string }) => {
-        excluded.add(row.date);
-        excludedNutritionDates.push(row.date);
+      type ItemJoin = { name: string; legacy_key: string | null };
+      const wanted = new Set(requestedSupplements);
+      (data as unknown as Array<{
+        date: string;
+        amount: number;
+        item: ItemJoin | ItemJoin[] | null;
+      }> | null)?.forEach((row) => {
+        // PostgREST types a to-one embed as an array.
+        const item = Array.isArray(row.item) ? row.item[0] ?? null : row.item;
+        if (!item) return;
+        const key = item.legacy_key ?? item.name;
+        if (!wanted.has(key)) return;
+        (supplements[key] ??= []).push({ date: row.date, amount: row.amount });
       });
 
-      const nutrition = allDates
-        .filter(date => !excluded.has(date))
-        .map(date => nutritionByDate[date] || {
-          date,
-          calories: 0,
-          protein: 0,
-          carbs: 0,
-          fat: 0,
-          saturatedFat: 0,
-          transFat: 0,
-          polyunsaturatedFat: 0,
-          monounsaturatedFat: 0,
-          sodium: 0,
-          fiber: 0,
-          sugar: 0,
-          addedSugar: 0,
-          vitaminA: 0,
-          vitaminC: 0,
-          vitaminD: 0,
-          calcium: 0,
-          iron: 0,
-        });
-
-      const exercise = allDates.map(date => exerciseByDate[date] || {
-        date,
-        workouts: 0,
-        totalSets: 0,
-        totalVolume: 0,
+      // Guarantee a (possibly empty) series for everything requested.
+      requestedSupplements.forEach((key) => {
+        supplements[key] ??= [];
       });
-
-      const cardio = allDates.map(date => cardioByDate[date] || {
-        date,
-        sessions: 0,
-        totalMinutes: 0,
-      });
-
-      const next = {
-        nutrition,
-        excludedNutritionDates,
-        whoop,
-        creatine,
-        supplements,
-        exercise,
-        cardio,
-      };
-      setData(next);
-      setCached(cacheKey, next);
-    } catch (error) {
-      console.error("Failed to fetch analytics data:", error);
-    } finally {
-      setIsLoading(false);
     }
-    // supplementCacheKey (not the array) is the dependency, so a caller passing
-    // a fresh array literal every render doesn't cause a refetch loop.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [range, cacheKey, supplementCacheKey]);
 
-  useEffect(() => {
-    // On range change: swap in cached data instantly, then revalidate.
-    const cached = getCached<AnalyticsData>(cacheKey);
-    setData(cached ?? EMPTY_ANALYTICS);
-    setIsLoading(cached === undefined);
-    fetchData();
-  }, [cacheKey, fetchData]);
+    // Kept so existing consumers of `creatine` keep working.
+    const creatine: DailyCreatine[] = supplements.creatine ?? [];
 
-  return { data, isLoading, refetch: fetchData };
-}
+    // Aggregate exercise by date
+    const exerciseByDate: Record<string, DailyExercise> = {};
+    (exerciseLogs as AnalyticsExerciseLog[] | null)?.forEach((log) => {
+      const date = log.date;
+      if (!exerciseByDate[date]) {
+        exerciseByDate[date] = { date, workouts: 0, totalSets: 0, totalVolume: 0 };
+      }
+      exerciseByDate[date].workouts += 1;
+      log.exercise_sets?.forEach((set) => {
+        if (!set.is_warmup) {
+          exerciseByDate[date].totalSets += 1;
+          exerciseByDate[date].totalVolume += (set.reps || 0) * (set.weight || 0);
+        }
+      });
+    });
 
-// Helper to calculate stats for a metric
-export function calculateStats(values: number[]): MetricStats {
-  const validValues = values.filter(v => v > 0);
-  if (validValues.length === 0) {
-    return { current: 0, average: 0, min: 0, max: 0, trend: 0 };
-  }
+    // Aggregate cardio by date
+    const cardioByDate: Record<string, DailyCardio> = {};
+    (cardioLogs as AnalyticsCardioLog[] | null)?.forEach((log) => {
+      const date = log.date;
+      if (!cardioByDate[date]) {
+        cardioByDate[date] = { date, sessions: 0, totalMinutes: 0 };
+      }
+      cardioByDate[date].sessions += 1;
+      cardioByDate[date].totalMinutes += log.duration_minutes || 0;
+    });
 
-  const current = validValues[validValues.length - 1] || 0;
-  const average = validValues.reduce((a, b) => a + b, 0) / validValues.length;
-  const min = Math.min(...validValues);
-  const max = Math.max(...validValues);
+    // Days the user marked as not-accurately-tracked. Their nutrition is
+    // dropped from every nutrition series: a partially-logged day looks like
+    // a genuine low-calorie day and would quietly drag averages and
+    // correlations. Only nutrition is affected — sleep, recovery and workout
+    // data for the same day are still real and stay in.
+    const flaggedDays = await readPages("nutrition quality flags", async (from, to) => {
+      const result = await supabase
+      .from("daily_notes")
+      .select("date, nutrition_quality")
+      .eq("user_id", userId)
+      .gte("date", startDate)
+      .lte("date", endDate)
+      .not("nutrition_quality", "is", null)
+      .order("id").range(from, to).abortSignal(signal);
+      if (isMissingTable(result.error) || isMissingNutritionQuality(result.error)) {
+        return { data: [], error: null };
+      }
+      return result;
+    });
+    const excludedNutritionDates = flaggedDays.map((row) => row.date).sort();
+    const excluded = new Set(excludedNutritionDates);
 
-  // Calculate trend (compare last half to first half)
-  const mid = Math.floor(validValues.length / 2);
-  const firstHalf = validValues.slice(0, mid);
-  const secondHalf = validValues.slice(mid);
+    const byDate = (a: { date: string }, b: { date: string }) => a.date.localeCompare(b.date);
+    return {
+      nutrition: aggregateNutrition(foodLogs, excluded),
+      excludedNutritionDates,
+      whoop,
+      creatine,
+      supplements,
+      exercise: Object.values(exerciseByDate).sort(byDate),
+      cardio: Object.values(cardioByDate).sort(byDate),
+    };
+  }, [userId, startDate, endDate, supplementCacheKey]);
 
-  const firstAvg = firstHalf.length > 0
-    ? firstHalf.reduce((a, b) => a + b, 0) / firstHalf.length
-    : 0;
-  const secondAvg = secondHalf.length > 0
-    ? secondHalf.reduce((a, b) => a + b, 0) / secondHalf.length
-    : 0;
-
-  const trend = firstAvg > 0 ? ((secondAvg - firstAvg) / firstAvg) * 100 : 0;
-
-  return { current, average, min, max, trend };
+  const result = useAnalyticsQuery(cacheKey, fetchData);
+  return { ...result, data: result.data ?? EMPTY_ANALYTICS };
 }

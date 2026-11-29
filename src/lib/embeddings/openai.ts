@@ -2,9 +2,31 @@
 
 export const FOOD_EMBEDDING_MODEL = "text-embedding-3-small";
 
-interface EmbeddingResponse {
-  data?: Array<{ index: number; embedding: number[] }>;
-  error?: { message?: string };
+const FOOD_EMBEDDING_DIMENSIONS = 1536;
+
+function parseEmbeddings(payload: unknown, count: number): number[][] {
+  const data = (payload as { data?: unknown } | null)?.data;
+  if (!Array.isArray(data) || data.length !== count) {
+    throw new Error("Embedding response was incomplete");
+  }
+
+  const embeddings: number[][] = [];
+  const indices = new Set<number>();
+  for (const item of data) {
+    const index: unknown = item?.index;
+    const embedding: unknown = item?.embedding;
+    if (typeof index !== "number" || !Number.isInteger(index) ||
+        index < 0 || index >= count || indices.has(index)) {
+      throw new Error("Embedding response contained an invalid index");
+    }
+    if (!Array.isArray(embedding) || embedding.length !== FOOD_EMBEDDING_DIMENSIONS ||
+        !embedding.every((value) => typeof value === "number" && Number.isFinite(value))) {
+      throw new Error("Embedding response contained an invalid vector");
+    }
+    indices.add(index);
+    embeddings[index] = embedding;
+  }
+  return embeddings;
 }
 
 export async function generateEmbeddings(texts: string[]): Promise<number[][]> {
@@ -26,6 +48,7 @@ export async function generateEmbeddings(texts: string[]): Promise<number[][]> {
     body: JSON.stringify({
       model: FOOD_EMBEDDING_MODEL,
       input: texts,
+      encoding_format: "float",
     }),
   });
 
@@ -33,14 +56,7 @@ export async function generateEmbeddings(texts: string[]): Promise<number[][]> {
     throw new Error(`Embedding request failed with HTTP ${response.status}`);
   }
 
-  const payload = (await response.json()) as EmbeddingResponse;
-  if (!payload.data || payload.data.length !== texts.length) {
-    throw new Error(payload.error?.message || "Embedding response was incomplete");
-  }
-
-  return payload.data
-    .sort((a, b) => a.index - b.index)
-    .map((item) => item.embedding);
+  return parseEmbeddings(await response.json(), texts.length);
 }
 
 export async function generateEmbedding(text: string): Promise<number[]> {

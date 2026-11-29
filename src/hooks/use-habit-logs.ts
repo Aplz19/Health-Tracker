@@ -29,6 +29,7 @@ export function useHabitLogs(
   const [isLoading, setIsLoading] = useState(() => !hasCached(cacheKey));
   const [error, setError] = useState<string | null>(null);
   const initializedRef = useRef<string | null>(null);
+  const readVersion = useRef(0);
   // Stabilize for dependency comparison
   const habitsString = enabledHabits
     .map((h) => `${h.key}:${h.valueKind}`)
@@ -47,7 +48,8 @@ export function useHabitLogs(
   );
 
   const fetchLogs = useCallback(async () => {
-    if (!hasCached(cacheKey)) setIsLoading(true);
+    const version = ++readVersion.current;
+    setIsLoading(true);
     setError(null);
     try {
       const { data: { session } } = await supabase.auth.getSession();
@@ -61,6 +63,7 @@ export function useHabitLogs(
         .eq("date", date);
 
       if (error) throw error;
+      if (version !== readVersion.current) return;
       const existingLogs = (data as HabitLog[]) || [];
       setLogs(existingLogs);
 
@@ -92,19 +95,23 @@ export function useHabitLogs(
 
           const { data: insertedData, error: insertError } = await supabase
             .from("habit_logs")
-            .insert(newLogs)
+            .upsert(newLogs, { onConflict: "user_id,date,habit_key", ignoreDuplicates: true })
             .select();
 
-          if (!insertError && insertedData) {
+          if (version !== readVersion.current) return;
+          if (insertError) throw insertError;
+          if (insertedData) {
             setLogs((prev) => [...prev, ...(insertedData as HabitLog[])]);
           }
         }
         initializedRef.current = date;
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to fetch habit logs");
+      if (version === readVersion.current) {
+        setError(err instanceof Error ? err.message : "Failed to fetch habit logs");
+      }
     } finally {
-      setIsLoading(false);
+      if (version === readVersion.current) setIsLoading(false);
     }
   }, [date, habitsString, habitsV2, cacheKey, setLogs]);
 
@@ -114,6 +121,7 @@ export function useHabitLogs(
     setLogsState(cached ?? []);
     setIsLoading(cached === undefined);
     fetchLogs();
+    return () => { readVersion.current++; };
   }, [cacheKey, fetchLogs]);
 
   const getLogForHabit = useCallback(
@@ -129,6 +137,7 @@ export function useHabitLogs(
       valueKind: HabitValueKind,
       fields: { completed: boolean; amount: number | null; value_text: string | null }
     ): Promise<void> => {
+      readVersion.current++;
       try {
         const { data: { session } } = await supabase.auth.getSession();
         const user = session?.user;
@@ -180,7 +189,7 @@ export function useHabitLogs(
         }
       } catch (err) {
         await fetchLogs();
-        throw err;
+        setError(err instanceof Error ? err.message : "Could not save the habit. Try again.");
       }
     },
     [date, logs, habitsV2, setLogs, fetchLogs]
@@ -189,6 +198,7 @@ export function useHabitLogs(
   // Delete a log row entirely - restores NA for scale/choice habits.
   const clearLog = useCallback(
     async (habitKey: string): Promise<void> => {
+      readVersion.current++;
       try {
         const { data: { session } } = await supabase.auth.getSession();
         const user = session?.user;
@@ -204,7 +214,7 @@ export function useHabitLogs(
         if (error) throw error;
       } catch (err) {
         await fetchLogs();
-        throw err;
+        setError(err instanceof Error ? err.message : "Could not clear the habit. Try again.");
       }
     },
     [date, setLogs, fetchLogs]

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { syncDailySummary } from "@/lib/daily-summary/aggregate";
-import { SUMMARY_TIME_ZONE, addDays, dateRange, previousLocalDate } from "@/lib/daily-summary/date";
+import { SUMMARY_TIME_ZONE, addDays, dateRange, isCalendarDate, previousLocalDate } from "@/lib/daily-summary/date";
 
 // Vercel Cron (UTC) -- see vercel.json. Runs after the Whoop sync so that a
 // day's strain is final before it is summarized.
@@ -23,7 +23,8 @@ const DEFAULT_WINDOW_DAYS = 3;
 export async function GET(request: NextRequest) {
   // Verify the request is from Vercel Cron (security)
   const authHeader = request.headers.get("authorization");
-  if (authHeader !== `Bearer ${process.env.CRON_SECRET}`) {
+  const secret = process.env.CRON_SECRET;
+  if (!secret || authHeader !== `Bearer ${secret}`) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
@@ -48,11 +49,15 @@ export async function GET(request: NextRequest) {
     // Summarize days that have ENDED in the user's timezone -- never
     // `new Date()`, which is the UTC date and has already rolled over.
     const requested = params.get("date");
-    if (requested && !/^\d{4}-\d{2}-\d{2}$/.test(requested)) {
-      return NextResponse.json({ error: "date must be YYYY-MM-DD" }, { status: 400 });
+    if (requested !== null && !isCalendarDate(requested)) {
+      return NextResponse.json({ error: "date must be a valid YYYY-MM-DD date" }, { status: 400 });
     }
 
-    const windowDays = Math.min(Math.max(Number(params.get("days") ?? DEFAULT_WINDOW_DAYS), 1), 14);
+    const days = Number(params.get("days") ?? DEFAULT_WINDOW_DAYS);
+    if (!requested && (!Number.isSafeInteger(days) || days < 1)) {
+      return NextResponse.json({ error: "days must be a positive integer" }, { status: 400 });
+    }
+    const windowDays = Math.min(days, 14);
     const lastDay = previousLocalDate();
     const dates = requested ? [requested] : dateRange(addDays(lastDay, -(windowDays - 1)), lastDay);
 

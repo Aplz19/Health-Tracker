@@ -1,4 +1,4 @@
-import { createClient } from "@supabase/supabase-js";
+import { getRequiredServerSupabase } from "../supabase/server";
 import type {
   WhoopTokens,
   WhoopTokenResponse,
@@ -13,29 +13,17 @@ import type {
 
 const WHOOP_API_BASE = "https://api.prod.whoop.com";
 
-// Server-side Supabase client with service role (bypasses RLS)
-function getSupabase() {
-  // Use service role key for server operations - required to write to whoop_tokens
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!serviceKey) {
-    console.warn("SUPABASE_SERVICE_ROLE_KEY not set, falling back to anon key");
-  }
-  return createClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    serviceKey || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
-  );
-}
-
 // Get stored tokens for a specific user
 export async function getStoredTokens(userId: string): Promise<WhoopTokens | null> {
-  const supabase = getSupabase();
+  const supabase = getRequiredServerSupabase();
   const { data, error } = await supabase
     .from("whoop_tokens")
     .select("*")
     .eq("user_id", userId)
-    .single();
+    .maybeSingle();
 
-  if (error || !data) return null;
+  if (error) throw new Error("Failed to read the WHOOP connection");
+  if (!data) return null;
   return data as WhoopTokens;
 }
 
@@ -47,7 +35,7 @@ export async function storeTokens(
   expiresIn: number,
   whoopUserId?: number
 ): Promise<void> {
-  const supabase = getSupabase();
+  const supabase = getRequiredServerSupabase();
   const expiresAt = new Date(Date.now() + expiresIn * 1000).toISOString();
 
   console.log("[Whoop] Storing tokens for user:", userId);
@@ -66,8 +54,7 @@ export async function storeTokens(
   );
 
   if (error) {
-    console.error("[Whoop] Failed to store tokens:", error);
-    throw new Error(`Failed to store Whoop tokens: ${error.message}`);
+    throw new Error("Failed to store the WHOOP connection");
   }
 
   console.log("[Whoop] Tokens stored successfully");
@@ -75,8 +62,9 @@ export async function storeTokens(
 
 // Delete tokens for a specific user
 export async function deleteTokens(userId: string): Promise<void> {
-  const supabase = getSupabase();
-  await supabase.from("whoop_tokens").delete().eq("user_id", userId);
+  const supabase = getRequiredServerSupabase();
+  const { error } = await supabase.from("whoop_tokens").delete().eq("user_id", userId);
+  if (error) throw new Error("Failed to remove the WHOOP connection");
 }
 
 // Check if token is expired
@@ -119,17 +107,15 @@ export async function refreshAccessToken(
       client_id: process.env.WHOOP_CLIENT_ID!,
       client_secret: process.env.WHOOP_CLIENT_SECRET!,
     }),
+    signal: AbortSignal.timeout(15_000),
   });
 
   if (!response.ok) {
-    // Capture the body: WHOOP distinguishes a dead grant (invalid_grant) from a
-    // transient failure here, and `statusText` alone throws that away -- which
-    // is what made every failure look permanent.
-    const body = await response.text().catch(() => "");
+    const payload = await response.json().catch(() => null) as { error?: string } | null;
     throw new WhoopRefreshError(
-      `Failed to refresh token: ${response.status} ${response.statusText} ${body}`.trim(),
+      `Failed to refresh WHOOP token (HTTP ${response.status})`,
       response.status,
-      /invalid_grant/i.test(body)
+      payload?.error === "invalid_grant"
     );
   }
 
@@ -168,14 +154,27 @@ export async function getValidAccessToken(
 
   try {
     const newTokens = await refreshAccessToken(tokens.refresh_token);
-    await storeTokens(
-      userId,
-      newTokens.access_token,
-      newTokens.refresh_token,
-      newTokens.expires_in,
-      tokens.whoop_user_id || undefined
-    );
-    return newTokens.access_token;
+    const supabase = getRequiredServerSupabase();
+    const now = Date.now();
+    // Use the row identity and timestamp version for compare-and-set. Sending
+    // a refresh token as a PostgREST filter would put it in a request URL.
+    const { data, error } = await supabase.from("whoop_tokens").update({
+      access_token: newTokens.access_token,
+      refresh_token: newTokens.refresh_token,
+      expires_at: new Date(now + newTokens.expires_in * 1000).toISOString(),
+      updated_at: new Date(Math.max(now, Date.parse(tokens.updated_at) + 1)).toISOString(),
+    }).eq("user_id", userId)
+      .eq("id", tokens.id)
+      .eq("updated_at", tokens.updated_at)
+      .eq("expires_at", tokens.expires_at)
+      .select("id")
+      .maybeSingle();
+    if (error) throw new Error("Failed to save the WHOOP token refresh");
+    if (data) return newTokens.access_token;
+    // A disconnect or another authorization changed what we read. A refresh
+    // may update its own row only, and cannot create or restore a connection.
+    const current = await getStoredTokens(userId);
+    return current && !isTokenExpired(current) ? current.access_token : null;
   } catch (err) {
     const invalidGrant = err instanceof WhoopRefreshError && err.isInvalidGrant;
 
@@ -196,31 +195,38 @@ export async function getValidAccessToken(
     // single bad request.
     console.error(
       `[Whoop] token refresh failed for ${userId}` +
-        (invalidGrant ? " (invalid_grant -- the member may have revoked access)" : " (transient)"),
-      err
+        (invalidGrant ? " (invalid_grant -- the member may have revoked access)" : " (transient)")
     );
     return null;
+  }
+}
+
+class WhoopApiError extends Error {
+  constructor(readonly status: number, endpoint: string) {
+    super(`WHOOP API request failed (HTTP ${status}) for ${endpoint}`);
   }
 }
 
 // Generic API request helper
 async function whoopFetch<T>(
   endpoint: string,
-  accessToken: string
+  accessToken: string,
+  collectionDeadline?: AbortSignal,
 ): Promise<T> {
   const url = `${WHOOP_API_BASE}${endpoint}`;
-  console.log(`[Whoop API] Fetching: ${url}`);
+  const path = endpoint.split("?")[0];
+  const perRequestDeadline = AbortSignal.timeout(15_000);
 
   const response = await fetch(url, {
     headers: {
       Authorization: `Bearer ${accessToken}`,
     },
+    signal: collectionDeadline ? AbortSignal.any([collectionDeadline, perRequestDeadline]) : perRequestDeadline,
   });
 
   if (!response.ok) {
-    const errorBody = await response.text().catch(() => "");
-    console.error(`[Whoop API] Error ${response.status} for ${endpoint}:`, errorBody);
-    throw new Error(`Whoop API error: ${response.status} ${response.statusText} - ${endpoint}`);
+    console.error(`[Whoop API] Error ${response.status} for ${path}`);
+    throw new WhoopApiError(response.status, path);
   }
 
   return response.json();
@@ -234,6 +240,8 @@ async function fetchAllPages<T>(
   endDate: string
 ): Promise<T[]> {
   const allRecords: T[] = [];
+  const seenTokens = new Set<string>();
+  const deadline = AbortSignal.timeout(45_000);
   let nextToken: string | null = null;
 
   do {
@@ -249,7 +257,8 @@ async function fetchAllPages<T>(
 
     const response = await whoopFetch<WhoopPaginatedResponse<T>>(
       `${endpoint}?${params}`,
-      accessToken
+      accessToken,
+      deadline,
     );
 
     if (response.records && response.records.length > 0) {
@@ -257,6 +266,11 @@ async function fetchAllPages<T>(
     }
 
     nextToken = response.next_token || null;
+    if (nextToken) {
+      if (seenTokens.has(nextToken)) throw new Error("WHOOP pagination repeated a continuation token");
+      if (seenTokens.size >= 199) throw new Error("WHOOP pagination exceeded 200 pages");
+      seenTokens.add(nextToken);
+    }
   } while (nextToken);
 
   return allRecords;
@@ -316,6 +330,16 @@ export async function fetchWorkouts(
     startDate,
     endDate
   );
+}
+
+/** A provider 404 is the only successful absence signal for reconciliation. */
+export async function fetchWorkoutById(accessToken: string, id: string): Promise<WhoopWorkout | null> {
+  try {
+    return await whoopFetch<WhoopWorkout>(`/developer/v2/activity/workout/${encodeURIComponent(id)}`, accessToken);
+  } catch (error) {
+    if (error instanceof WhoopApiError && error.status === 404) return null;
+    throw error;
+  }
 }
 
 // Fetch the WHOOP profile (v2). Used to learn the WHOOP-side numeric user id,

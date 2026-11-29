@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { parseWhoopSyncInput } from "@/lib/whoop/sync-input";
 import { createClient } from "@supabase/supabase-js";
 import { createServerClient } from "@supabase/ssr";
 import { getValidAccessToken } from "@/lib/whoop/client";
@@ -42,6 +43,11 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const input = await parseWhoopSyncInput(request, 7);
+    if (!input) {
+      return NextResponse.json({ error: "Use 1 to 730 days and a valid timezone" }, { status: 400 });
+    }
+
     const accessToken = await getValidAccessToken(user.id);
 
     if (!accessToken) {
@@ -51,13 +57,9 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Parse request body for date range
-    const body = await request.json().catch(() => ({}));
-    const days = body.days || 7;
-
     // Calculate date range
-    const endStr = localDateString(new Date(), body.timeZone ?? "UTC");
-    const startStr = addDays(endStr, -days);
+    const endStr = localDateString(new Date(), input.timeZone);
+    const startStr = addDays(endStr, -input.days);
 
     const result = await syncWhoopRange(getSupabase(), user.id, startStr, endStr, accessToken);
     return NextResponse.json({

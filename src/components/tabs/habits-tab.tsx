@@ -213,9 +213,9 @@ function ChoiceRow({
 // ---------------------------------------------------------------------------
 
 function DayNote({ date }: { date: string }) {
-  const { note, setNote, saveNote, available } = useDailyNote(date);
+  const { note, setNote, saveNote, available, isLoading, saveError } = useDailyNote(date);
 
-  if (!available) return null;
+  if (!available || isLoading) return null;
 
   return (
     <div className="space-y-2">
@@ -230,6 +230,12 @@ function DayNote({ date }: { date: string }) {
         placeholder="Anything worth remembering about today - free form, no structure needed."
         className="min-h-24 text-base"
       />
+      {saveError && (
+        <div role="alert" className="text-sm text-destructive">
+          Could not save your note.{" "}
+          <button type="button" className="underline" onClick={() => saveNote(note)}>Retry</button>
+        </div>
+      )}
     </div>
   );
 }
@@ -240,6 +246,10 @@ function DayNote({ date }: { date: string }) {
 
 export function HabitsTab() {
   const { selectedDate } = useDate();
+  return <HabitDay key={format(selectedDate, "yyyy-MM-dd")} selectedDate={selectedDate} />;
+}
+
+function HabitDay({ selectedDate }: { selectedDate: Date }) {
   const dateString = format(selectedDate, "yyyy-MM-dd");
 
   const {
@@ -256,6 +266,7 @@ export function HabitsTab() {
     setNumberAmount,
     setScaleValue,
     setChoiceValue,
+    error: logsError,
     isLoading: isLogsLoading,
   } = useHabitLogs(dateString, enabledHabits, v2Available);
 
@@ -268,6 +279,7 @@ export function HabitsTab() {
       </div>
 
       <div className="space-y-2">
+        {logsError && <p role="alert" className="text-sm text-destructive">{logsError}</p>}
         {isLoading ? (
           <div className="rounded-lg border bg-card px-4 py-8 text-center">
             <span className="text-sm text-muted-foreground">Loading habits...</span>

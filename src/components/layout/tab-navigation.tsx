@@ -40,23 +40,23 @@ export function TabNavigation() {
   return (
     <Tabs defaultValue="dietary" className="w-full">
       <TabsList className="grid h-11 w-full grid-cols-5 sticky top-[calc(3.5rem+env(safe-area-inset-top))] z-40 bg-background sm:h-9">
-        <TabsTrigger value="dietary" className="flex items-center gap-1.5">
+        <TabsTrigger value="dietary" aria-label="Dietary" className="flex items-center gap-1.5">
           <Apple className="h-4 w-4" />
           <span className="hidden sm:inline">Dietary</span>
         </TabsTrigger>
-        <TabsTrigger value="workout" className="flex items-center gap-1.5">
+        <TabsTrigger value="workout" aria-label="Workout" className="flex items-center gap-1.5">
           <Dumbbell className="h-4 w-4" />
           <span className="hidden sm:inline">Workout</span>
         </TabsTrigger>
-        <TabsTrigger value="habits" className="flex items-center gap-1.5">
+        <TabsTrigger value="habits" aria-label="Habits" className="flex items-center gap-1.5">
           <ListChecks className="h-4 w-4" />
           <span className="hidden sm:inline">Habits</span>
         </TabsTrigger>
-        <TabsTrigger value="whoop" className="flex items-center gap-1.5">
+        <TabsTrigger value="whoop" aria-label="Whoop" className="flex items-center gap-1.5">
           <Activity className="h-4 w-4" />
           <span className="hidden sm:inline">Whoop</span>
         </TabsTrigger>
-        <TabsTrigger value="analytics" className="flex items-center gap-1.5">
+        <TabsTrigger value="analytics" aria-label="Analytics" className="flex items-center gap-1.5">
           <BarChart3 className="h-4 w-4" />
           <span className="hidden sm:inline">Analytics</span>
         </TabsTrigger>

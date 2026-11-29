@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, Search, Dumbbell } from "lucide-react";
 import {
   Dialog,
@@ -27,6 +27,8 @@ export function ExercisePickerDialog({
 }: ExercisePickerDialogProps) {
   const [selectedCategory, setSelectedCategory] = useState<ExerciseCategory | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
+  const [selectError, setSelectError] = useState<string | null>(null);
+  const selecting = useRef(false);
   const { exercises, isLoading } = useExercises();
 
   // Count exercises per category
@@ -48,17 +50,23 @@ export function ExercisePickerDialog({
     : [];
 
   const handleSelect = async (exercise: Exercise) => {
+    if (selecting.current) return;
+    selecting.current = true;
+    setSelectError(null);
     try {
       await onSelectExercise(exercise.id);
       handleClose();
-    } catch {
-      // Error handled by hook
+    } catch (error) {
+      setSelectError(error instanceof Error ? error.message : "Could not add exercise. Try again.");
+    } finally {
+      selecting.current = false;
     }
   };
 
   const handleClose = () => {
     setSelectedCategory(null);
     setSearchQuery("");
+    setSelectError(null);
     onOpenChange(false);
   };
 
@@ -91,6 +99,8 @@ export function ExercisePickerDialog({
             </DialogTitle>
           )}
         </DialogHeader>
+
+        {selectError && <p role="alert" className="px-4 py-2 text-sm text-destructive">{selectError}</p>}
 
         {/* Search bar - only show on main screen */}
         {!selectedCategory && (

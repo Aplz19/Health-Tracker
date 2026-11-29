@@ -1,8 +1,9 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useEffect, useCallback } from "react";
 import { supabase } from "@/lib/supabase/client";
-import { getCached, hasCached, setCached } from "@/lib/client-cache";
+import { useAuth } from "@/contexts/auth-context";
+import { useScopedNutritionRows } from "./use-scoped-nutrition-rows";
 import type { Food, FoodLog } from "@/lib/supabase/types";
 import { FOOD_CLIENT_COLUMNS, normalizeFood } from "@/lib/food/client-food";
 
@@ -11,33 +12,14 @@ export interface FoodLogWithFood extends FoodLog {
 }
 
 export function useFoodLogs(date: string) {
-  const cacheKey = `food_logs:${date}`;
-  const [logs, setLogsState] = useState<FoodLogWithFood[]>(
-    () => getCached<FoodLogWithFood[]>(cacheKey) ?? []
-  );
-  const [isLoading, setIsLoading] = useState(() => !hasCached(cacheKey));
-  const [error, setError] = useState<string | null>(null);
-
-  // Write-through setter keeps the cache in sync with every state change.
-  const setLogs = useCallback(
-    (updater: React.SetStateAction<FoodLogWithFood[]>) => {
-      setLogsState((prev) => {
-        const next = typeof updater === "function" ? updater(prev) : updater;
-        setCached(cacheKey, next);
-        return next;
-      });
-    },
-    [cacheKey]
-  );
+  const { user } = useAuth();
+  const userId = user?.id;
+  const { rows: logs, isLoading, error, apply, fetchRows, report } =
+    useScopedNutritionRows<FoodLogWithFood>(`food_logs:${userId ?? "anonymous"}:${date}`);
 
   const fetchLogs = useCallback(async () => {
-    if (!hasCached(cacheKey)) setIsLoading(true);
-    setError(null);
-    try {
-      const { data: { session } } = await supabase.auth.getSession();
-      const user = session?.user;
-      if (!user) throw new Error("Not authenticated");
-
+    if (!userId) return;
+    await fetchRows(async () => {
       const { data, error } = await supabase
         .from("food_logs")
         .select(`
@@ -45,89 +27,100 @@ export function useFoodLogs(date: string) {
           food:foods (${FOOD_CLIENT_COLUMNS})
         `)
         .eq("date", date)
-        .eq("user_id", user.id)
+        .eq("user_id", userId)
         .order("created_at", { ascending: true });
 
       if (error) throw error;
       const rows = (data || []) as unknown as Array<FoodLog & {
         food: Parameters<typeof normalizeFood>[0];
       }>;
-      setLogs(rows.map((row) => ({ ...row, food: normalizeFood(row.food) })));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to fetch food logs");
-    } finally {
-      setIsLoading(false);
-    }
-  }, [date, cacheKey, setLogs]);
+      return rows.map((row) => ({ ...row, food: normalizeFood(row.food) }));
+    }, "Failed to fetch food logs");
+  }, [date, userId, fetchRows]);
 
-  const addLog = async (foodId: string, mealId: string, servings: number) => {
-    setError(null);
+  const addLogs = async (mealId: string, items: ReadonlyArray<{ foodId: string; servings: number }>) => {
+    if (items.length === 0) return;
+    if (items.some(({ servings }) => !Number.isFinite(servings) || servings <= 0)) {
+      throw new Error("Servings must be a positive number");
+    }
+    report(null);
     try {
-      const { data: { session } } = await supabase.auth.getSession();
-      const user = session?.user;
-      if (!user) throw new Error("Not authenticated");
+      if (!userId) throw new Error("Not authenticated");
 
       const { data, error } = await supabase
         .from("food_logs")
-        .insert({
-          user_id: user.id,
+        .insert(items.map(({ foodId, servings }) => ({
+          user_id: userId,
           food_id: foodId,
           date,
           meal_id: mealId,
           servings,
-        })
+        })))
         .select(`
           *,
           food:foods (${FOOD_CLIENT_COLUMNS})
-        `)
-        .single();
+        `);
 
       if (error) throw error;
-      const row = data as unknown as FoodLog & {
+      const rows = data as unknown as Array<FoodLog & {
         food: Parameters<typeof normalizeFood>[0];
-      };
-      const normalized = { ...row, food: normalizeFood(row.food) };
-      setLogs((prev) => [...prev, normalized]);
-      return data;
+      }>;
+      const normalized = rows.map((row) => ({ ...row, food: normalizeFood(row.food) }));
+      if (!apply((prev) => {
+        const currentIds = new Set(prev.map(({ id }) => id));
+        return [...prev, ...normalized.filter(({ id }) => !currentIds.has(id))];
+      })) await fetchLogs();
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to add food log";
-      setError(message);
+      report(message);
       throw err;
     }
   };
 
+  const addLog = (foodId: string, mealId: string, servings: number) =>
+    addLogs(mealId, [{ foodId, servings }]);
+
   const updateLog = async (logId: string, servings: number) => {
-    setError(null);
+    report(null);
     try {
+      if (!userId) throw new Error("Not authenticated");
       const { error } = await supabase
         .from("food_logs")
         .update({ servings })
-        .eq("id", logId);
+        .eq("id", logId)
+        .eq("user_id", userId)
+        .eq("date", date)
+        .select("id")
+        .single();
 
       if (error) throw error;
-      setLogs((prev) =>
-        prev.map((log) => (log.id === logId ? { ...log, servings } : log))
-      );
+      if (!apply((prev) => prev.map((log) => log.id === logId ? { ...log, servings } : log)))
+        await fetchLogs();
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to update food log";
-      setError(message);
+      report(message);
       throw err;
     }
   };
 
   const deleteLog = async (logId: string) => {
-    setError(null);
+    report(null);
     try {
+      if (!userId) throw new Error("Not authenticated");
       const { error } = await supabase
         .from("food_logs")
         .delete()
-        .eq("id", logId);
+        .eq("id", logId)
+        .eq("user_id", userId)
+        .eq("date", date)
+        .select("id")
+        .single();
 
       if (error) throw error;
-      setLogs((prev) => prev.filter((log) => log.id !== logId));
+      if (!apply((prev) => prev.filter((log) => log.id !== logId))) await fetchLogs();
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to delete food log";
-      setError(message);
+      report(message);
       throw err;
     }
   };
@@ -138,18 +131,15 @@ export function useFoodLogs(date: string) {
   };
 
   useEffect(() => {
-    // On date change: swap in cached data instantly, then revalidate.
-    const cached = getCached<FoodLogWithFood[]>(cacheKey);
-    setLogsState(cached ?? []);
-    setIsLoading(cached === undefined);
-    fetchLogs();
-  }, [cacheKey, fetchLogs]);
+    void fetchLogs();
+  }, [fetchLogs]);
 
   return {
     logs,
     isLoading,
     error,
     addLog,
+    addLogs,
     updateLog,
     deleteLog,
     getLogsByMealId,

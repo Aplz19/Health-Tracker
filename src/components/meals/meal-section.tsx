@@ -23,6 +23,7 @@ interface MealSectionProps {
   logs: FoodLogWithFood[];
   isLoading: boolean;
   onAddLog: (foodId: string, servings: number) => Promise<unknown>;
+  onAddLogs: (items: Array<{ foodId: string; servings: number }>) => Promise<void>;
   onUpdateLog: (logId: string, servings: number) => Promise<void>;
   onDeleteLog: (logId: string) => Promise<void>;
   onUpdateMeal: (updates: Partial<Pick<Meal, "name" | "time_hour" | "time_minute" | "is_pm">>) => Promise<void>;
@@ -34,11 +35,13 @@ export function MealSection({
   logs,
   isLoading,
   onAddLog,
+  onAddLogs,
   onUpdateLog,
   onDeleteLog,
   onUpdateMeal,
   onDeleteMeal,
 }: MealSectionProps) {
+  const [timePickerReset, setTimePickerReset] = useState(0);
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [isAIDialogOpen, setIsAIDialogOpen] = useState(false);
   const [isEditingName, setIsEditingName] = useState(false);
@@ -49,16 +52,14 @@ export function MealSection({
   };
 
   const addSavedMealToMeal = async (preset: SavedMealPresetWithItems) => {
-    await Promise.all(
-      preset.items.map((item) => onAddLog(item.food_id, item.servings))
-    );
+    await onAddLogs(preset.items.map((item) => ({ foodId: item.food_id, servings: item.servings })));
   };
 
   const handleNameBlur = (event: React.FocusEvent<HTMLInputElement>) => {
     setIsEditingName(false);
     const nextName = event.currentTarget.value.trim();
     if (nextName && nextName !== meal.name) {
-      onUpdateMeal({ name: nextName });
+      void onUpdateMeal({ name: nextName }).catch(() => {});
     }
   };
 
@@ -71,7 +72,9 @@ export function MealSection({
   };
 
   const handleTimeChange = (hour: number, minute: number, isPm: boolean) => {
-    onUpdateMeal({ time_hour: hour, time_minute: minute, is_pm: isPm });
+    void onUpdateMeal({ time_hour: hour, time_minute: minute, is_pm: isPm }).catch(() => {
+      setTimePickerReset((version) => version + 1);
+    });
   };
 
   const totalCalories = logs.reduce(
@@ -117,7 +120,7 @@ export function MealSection({
 
           {/* Time Picker */}
           <MealTimePicker
-            key={`${meal.time_hour}:${meal.time_minute}:${meal.is_pm}`}
+            key={`${meal.time_hour}:${meal.time_minute}:${meal.is_pm}:${timePickerReset}`}
             hour={meal.time_hour}
             minute={meal.time_minute}
             isPm={meal.is_pm}
@@ -135,7 +138,7 @@ export function MealSection({
             variant="ghost"
             size="icon"
             className="h-7 w-7 text-muted-foreground hover:text-destructive"
-            onClick={onDeleteMeal}
+            onClick={() => { void onDeleteMeal().catch(() => {}); }}
           >
             <Trash2 className="h-4 w-4" />
           </Button>
@@ -175,7 +178,7 @@ export function MealSection({
                   variant="ghost"
                   size="icon"
                   className="h-7 w-7 text-muted-foreground hover:text-destructive ml-2 shrink-0"
-                  onClick={() => onDeleteLog(log.id)}
+                  onClick={() => { void onDeleteLog(log.id).catch(() => {}); }}
                 >
                   <X className="h-4 w-4" />
                 </Button>
@@ -252,10 +255,7 @@ export function MealSection({
           }}
           food={editingLog.food}
           currentServings={editingLog.servings}
-          onSave={(servings) => {
-            onUpdateLog(editingLog.id, servings);
-            setEditingLog(null);
-          }}
+          onSave={(servings) => onUpdateLog(editingLog.id, servings)}
         />
       )}
     </div>

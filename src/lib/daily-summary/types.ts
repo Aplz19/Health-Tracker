@@ -1,10 +1,11 @@
 // Daily Summary Types - Aggregated data structure for AI analysis
 
 export interface DailySummaryTotals {
-  calories: number;
-  protein: number;
-  fat: number;
-  carbs: number;
+  /** Null when the nutrient was not recorded or some logged foods lack it. */
+  calories: number | null;
+  protein: number | null;
+  fat: number | null;
+  carbs: number | null;
   fiber: number | null;
   sugar: number | null;
   sodium: number | null;
@@ -21,10 +22,10 @@ export interface MealFoodItem {
   name: string;
   serving_size: string;
   servings: number;
-  calories: number;
-  protein: number;
-  fat: number;
-  carbs: number;
+  calories: number | null;
+  protein: number | null;
+  fat: number | null;
+  carbs: number | null;
 }
 
 export interface MealSummary {
@@ -36,10 +37,10 @@ export interface MealSummary {
   is_pm: boolean;
   foods: MealFoodItem[];
   meal_totals: {
-    calories: number;
-    protein: number;
-    fat: number;
-    carbs: number;
+    calories: number | null;
+    protein: number | null;
+    fat: number | null;
+    carbs: number | null;
   };
 }
 

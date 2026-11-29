@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { WhoopStep } from "./whoop-step";
 import { SupplementsStep } from "./supplements-step";
 import { HabitsStep } from "./habits-step";
@@ -13,35 +13,43 @@ interface OnboardingFlowProps {
 
 export function OnboardingFlow({ userId, onComplete }: OnboardingFlowProps) {
   const [step, setStep] = useState(0);
+  const [saveError, setSaveError] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const saving = useRef(false);
   const totalSteps = 3;
 
   const handleNext = () => {
     if (step < totalSteps - 1) {
       setStep(step + 1);
     } else {
-      completeOnboarding();
-    }
-  };
-
-  const handleSkip = () => {
-    if (step < totalSteps - 1) {
-      setStep(step + 1);
-    } else {
-      completeOnboarding();
+      void completeOnboarding();
     }
   };
 
   const completeOnboarding = async () => {
-    // Mark onboarding as complete
-    await supabase
-      .from("user_profiles")
-      .upsert({
-        user_id: userId,
-        onboarding_completed: true,
-        updated_at: new Date().toISOString(),
-      }, { onConflict: "user_id" });
-
-    onComplete();
+    if (saving.current) return;
+    saving.current = true;
+    setIsSaving(true);
+    setSaveError(false);
+    try {
+      const { error } = await supabase
+        .from("user_profiles")
+        .upsert({
+          user_id: userId,
+          onboarding_completed: true,
+          updated_at: new Date().toISOString(),
+        }, { onConflict: "user_id" });
+      if (error) {
+        setSaveError(true);
+      } else {
+        onComplete();
+      }
+    } catch {
+      setSaveError(true);
+    } finally {
+      saving.current = false;
+      setIsSaving(false);
+    }
   };
 
   return (
@@ -63,15 +71,21 @@ export function OnboardingFlow({ userId, onComplete }: OnboardingFlowProps) {
           {/* Step content */}
           <div className="bg-card border rounded-xl p-8 shadow-lg">
             {step === 0 && (
-              <WhoopStep onNext={handleNext} onSkip={handleSkip} />
+              <WhoopStep onNext={handleNext} onSkip={handleNext} />
             )}
             {step === 1 && (
-              <SupplementsStep onNext={handleNext} onSkip={handleSkip} />
+              <SupplementsStep onNext={handleNext} onSkip={handleNext} />
             )}
             {step === 2 && (
-              <HabitsStep onNext={handleNext} onSkip={handleSkip} isLastStep />
+              <HabitsStep onNext={handleNext} isLastStep isSaving={isSaving} />
             )}
           </div>
+
+          {saveError && (
+            <p role="alert" className="mt-4 text-center text-sm text-destructive">
+              Could not save your onboarding progress. Please try again.
+            </p>
+          )}
 
           {/* Step counter */}
           <p className="text-center text-sm text-muted-foreground mt-4">

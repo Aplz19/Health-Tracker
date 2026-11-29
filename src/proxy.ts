@@ -1,65 +1,74 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createServerClient } from "@supabase/ssr";
+import { createServerClient, type CookieOptions } from "@supabase/ssr";
 
 // Paths that don't require authentication
 // /api/whoop/webhook is public because WHOOP posts to it with no app session;
 // it authenticates every request itself by HMAC signature instead.
-const publicPaths = ["/login", "/signup", "/api/auth", "/api/cron", "/api/whoop/webhook"];
-// This exact machine-to-machine endpoint performs its own timing-safe bearer
-// authentication. Do not make the broader /api/admin namespace public.
-const bearerProtectedPaths = new Set([
+const publicPaths = new Set([
+  "/login",
+  "/signup",
+  "/api/cron/daily-sync",
+  "/api/cron/whoop-sync",
+  "/api/whoop/webhook",
   "/api/admin/food-embeddings",
   "/api/admin/restaurant-import",
+  "/sw.js",
+  "/manifest.json",
+  "/favicon.ico",
+  "/icon-192.png",
+  "/icon-512.png",
+  "/apple-touch-icon.png",
+  "/file.svg",
+  "/globe.svg",
+  "/next.svg",
+  "/vercel.svg",
+  "/window.svg",
 ]);
+const browserAuthPaths = new Set(["/api/whoop/auth", "/api/whoop/callback"]);
 
 export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
-  // Allow public paths
-  if (
-    bearerProtectedPaths.has(pathname) ||
-    publicPaths.some((path) => pathname.startsWith(path))
-  ) {
+  if (publicPaths.has(pathname) || pathname.startsWith("/_next/")) {
     return NextResponse.next();
   }
 
-  // Allow static files and Next.js internals
-  if (
-    pathname.startsWith("/_next") ||
-    pathname.startsWith("/favicon") ||
-    pathname.includes(".")
-  ) {
-    return NextResponse.next();
-  }
-
-  // Create Supabase client for server
+  const cookieUpdates = new Map<string, { value: string; options: CookieOptions }>();
   const supabase = createServerClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
     {
       cookies: {
-        get(name: string) {
-          return request.cookies.get(name)?.value;
+        getAll() {
+          return request.cookies.getAll();
         },
-        set() {
-          // Not needed for reading session
-        },
-        remove() {
-          // Not needed for reading session
+        setAll(cookies) {
+          for (const { name, value, options } of cookies) {
+            request.cookies.set(name, value);
+            cookieUpdates.set(name, { value, options });
+          }
         },
       },
     }
   );
 
-  const { data: { session } } = await supabase.auth.getSession();
-
-  // Redirect to login if no session
-  if (!session) {
-    const loginUrl = new URL("/login", request.url);
-    return NextResponse.redirect(loginUrl);
+  const { data: { user }, error } = await supabase.auth.getUser();
+  let response;
+  if (user && !error) {
+    response = NextResponse.next({ request });
+  } else if (pathname.startsWith("/api/") && !browserAuthPaths.has(pathname)) {
+    response = NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  } else {
+    response = NextResponse.redirect(new URL("/login", request.url));
   }
 
-  return NextResponse.next();
+  for (const [name, { value, options }] of cookieUpdates) {
+    response.cookies.set(name, value, options);
+  }
+  if (cookieUpdates.size > 0) {
+    response.headers.set("Cache-Control", "private, no-store");
+  }
+  return response;
 }
 
 export const config = {

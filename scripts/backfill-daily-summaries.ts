@@ -20,7 +20,10 @@
 import { createClient } from "@supabase/supabase-js";
 import { config } from "dotenv";
 import { syncDailySummary } from "../src/lib/daily-summary/aggregate";
-import { previousLocalDate } from "../src/lib/daily-summary/date";
+import { isCalendarDate, previousLocalDate } from "../src/lib/daily-summary/date";
+import { isMissingTable } from "../src/lib/daily-summary/source-errors";
+import { requireRead } from "../src/lib/supabase/read-pages";
+import { readWhoopDays } from "../src/lib/whoop/stored-days";
 
 config({ path: ".env.local" });
 
@@ -45,7 +48,6 @@ const SOURCE_TABLES = [
   "tracked_item_logs",
   "exercise_logs",
   "treadmill_sessions",
-  "whoop_data",
   "habit_logs",
   "daily_notes",
 ] as const;
@@ -62,24 +64,34 @@ const fromArg = arg("from");
 const toArg = arg("to") ?? previousLocalDate();
 const userArg = arg("user");
 
+if ((fromArg !== undefined && !isCalendarDate(fromArg)) || !isCalendarDate(toArg) || (fromArg && fromArg > toArg)) {
+  throw new Error("Provide valid --from and --to dates in YYYY-MM-DD format and ascending order");
+}
+
 /** Every date on which a user has at least one source row. */
 async function datesWithData(userId: string): Promise<Set<string>> {
   const dates = new Set<string>();
   for (const table of SOURCE_TABLES) {
     for (let offset = 0; ; offset += PAGE) {
-      const { data, error } = await supabase
+      const result = await supabase
         .from(table)
         .select("date")
         .eq("user_id", userId)
+        .lte("date", toArg)
+        .order("date")
+        .order("id")
         .range(offset, offset + PAGE - 1);
-      if (error) {
-        // A table missing in this deployment is not fatal; note and move on.
-        console.warn(`  ! ${table}: ${error.message}`);
-        break;
-      }
-      for (const row of data ?? []) if (row.date) dates.add(String(row.date).slice(0, 10));
-      if (!data || data.length < PAGE) break;
+      if (table === "daily_notes" && isMissingTable(result.error)) break;
+      const rows = requireRead(table, result) ?? [];
+      for (const row of rows) if (row.date) dates.add(String(row.date).slice(0, 10));
+      if (rows.length < PAGE) break;
     }
+  }
+  // WHOOP storage keys written by older releases can differ from wake dates.
+  // Use the same normalization as the summary that will consume these dates.
+  const whoopStart = fromArg ?? "0001-01-01";
+  if (whoopStart <= toArg) {
+    for (const row of await readWhoopDays(supabase, whoopStart, toArg, userId)) dates.add(row.date);
   }
   return dates;
 }

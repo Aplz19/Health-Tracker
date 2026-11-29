@@ -18,6 +18,7 @@ import {
   type TrackedItemDayLog,
 } from "@/hooks/use-tracked-items";
 import { SUPPLEMENT_DEFINITIONS } from "@/lib/supplements/config";
+import { parseTrackedDose } from "@/lib/supplements/inputs";
 
 // Icon/colour for an item. Migrated supplements keep the icon they always had
 // (matched via legacy_key); anything user-created falls back to a generic pill.
@@ -83,46 +84,91 @@ function DoseItemRow({
 }: {
   item: TrackedItem;
   log: TrackedItemDayLog | undefined;
-  onSetDoses: (doses: number) => void;
+  onSetDoses: (doses: number, remainingAmount?: number) => Promise<boolean>;
 }) {
   const { Icon, color } = itemVisuals(item);
   const scheduled = Math.max(1, item.doses_per_day);
   const taken = log ? log.doses_taken || (log.amount > 0 ? 1 : 0) : 0;
   const perDose = item.dose_amount ?? item.goal_amount ?? 0;
+  const [correction, setCorrection] = useState<{ count: number; token: string | undefined } | null>(null);
+  const [remainingAmount, setRemainingAmount] = useState("");
+  const [correctionError, setCorrectionError] = useState<string | null>(null);
+  const remainingCount = correction?.token === log?.write_token ? correction?.count ?? null : null;
+
+  const selectCount = (count: number) => {
+    if (count > 0 && count < (log?.baseline_count ?? taken)) {
+      setCorrection({ count, token: log?.write_token });
+      setRemainingAmount("");
+      setCorrectionError(null);
+    } else {
+      setCorrection(null);
+      void onSetDoses(count);
+    }
+  };
+
+  const saveCorrection = async () => {
+    if (remainingCount === null) return;
+    try {
+      const amount = parseTrackedDose(remainingAmount);
+      if (amount === null) throw new Error("Enter the total remaining amount.");
+      if (await onSetDoses(remainingCount, amount)) setCorrection(null);
+    } catch (error) {
+      setCorrectionError(error instanceof Error ? error.message : "Enter a valid amount.");
+    }
+  };
 
   return (
-    <div className="flex items-center justify-between gap-2 rounded-lg border bg-card px-4 py-2">
-      <div className="flex min-w-0 flex-1 items-center gap-2">
-        <Icon className={"h-4 w-4 shrink-0 " + color} />
-        <div className="min-w-0">
-          <span className="block truncate text-sm font-medium">{item.name}</span>
-          {perDose > 0 && (
-            <span className="block text-xs text-muted-foreground">
-              {perDose} {item.unit}
-              {scheduled > 1 ? " × " + scheduled + "/day" : ""}
+    <div className="space-y-2">
+      <div className="flex items-center justify-between gap-2 rounded-lg border bg-card px-4 py-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <Icon className={"h-4 w-4 shrink-0 " + color} />
+          <div className="min-w-0">
+            <span className="block truncate text-sm font-medium">{item.name}</span>
+            {perDose > 0 && (
+              <span className="block text-xs text-muted-foreground">
+                {perDose} {item.unit}
+                {scheduled > 1 ? " × " + scheduled + "/day" : ""}
+              </span>
+            )}
+            {log && taken > 0 && (
+              <span className="block text-xs text-muted-foreground">Logged {log.amount} {item.unit}</span>
+            )}
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-2">
+          {taken > 0 && (
+            <span className="text-xs text-green-500">
+              {scheduled > 1 ? taken + "/" + scheduled : "taken"}
             </span>
           )}
+          <div className="flex items-center gap-1">
+            {Array.from({ length: scheduled }).map((_, i) => (
+              <Checkbox
+                key={i}
+                checked={i < taken}
+                aria-label={item.name + " dose " + (i + 1) + " of " + scheduled}
+                // Ticking dose 3 means 3 taken; unticking dose 3 means 2.
+                onCheckedChange={(checked) => selectCount(checked === true ? i + 1 : i)}
+              />
+            ))}
+          </div>
         </div>
       </div>
-
-      <div className="flex shrink-0 items-center gap-2">
-        {taken > 0 && (
-          <span className="text-xs text-green-500">
-            {scheduled > 1 ? taken + "/" + scheduled : "taken"}
-          </span>
-        )}
-        <div className="flex items-center gap-1">
-          {Array.from({ length: scheduled }).map((_, i) => (
-            <Checkbox
-              key={i}
-              checked={i < taken}
-              aria-label={item.name + " dose " + (i + 1) + " of " + scheduled}
-              // Ticking dose 3 means 3 taken; unticking dose 3 means 2.
-              onCheckedChange={(checked) => onSetDoses(checked === true ? i + 1 : i)}
-            />
-          ))}
+      {remainingCount !== null && (
+        <div className="space-y-2 rounded-lg border bg-card p-3">
+          <label className="space-y-1 text-sm">
+            <span>Total {item.unit} taken across {remainingCount} earlier {remainingCount === 1 ? "dose" : "doses"}</span>
+            <Input type="number" min={0} step="any" value={remainingAmount}
+              onChange={(event) => setRemainingAmount(event.target.value)} />
+          </label>
+          {correctionError && <p role="alert" className="text-sm text-destructive">{correctionError}</p>}
+          <div className="flex gap-2">
+            <Button size="sm" onClick={saveCorrection}>Save correction</Button>
+            <Button size="sm" variant="outline" onClick={() => setCorrection(null)}>Cancel</Button>
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }
@@ -135,7 +181,7 @@ function TrackedItemRow({
 }: {
   item: TrackedItem;
   log: TrackedItemDayLog | undefined;
-  onSetDoses: (doses: number) => void;
+  onSetDoses: (doses: number, remainingAmount?: number) => Promise<boolean>;
   onSetAmount: (amount: number) => void;
 }) {
   if (item.kind === "supplement" && item.tracking_mode === "manual") {
@@ -158,6 +204,8 @@ export function DietaryTab() {
   const {
     meals,
     isLoading: isMealsLoading,
+    error: mealsError,
+    refetch: refetchMeals,
     addMeal,
     updateMeal,
     deleteMeal,
@@ -166,7 +214,10 @@ export function DietaryTab() {
   const {
     logs,
     isLoading: isLogsLoading,
+    error: logsError,
+    refetch: refetchLogs,
     addLog,
+    addLogs,
     updateLog,
     deleteLog,
     getLogsByMealId,
@@ -181,6 +232,9 @@ export function DietaryTab() {
     logs: itemLogs,
     available: itemsAvailable,
     isLoading: isItemsLoading,
+    logsReady: itemLogsReady,
+    logReadError: itemLogReadError,
+    refetchLogs: refetchItemLogs,
     setDosesTaken,
     setDayLog,
     fillFromDate,
@@ -199,6 +253,20 @@ export function DietaryTab() {
   const dayQuality = useNutritionDayQuality(dateString);
 
   const [isFilling, setIsFilling] = useState(false);
+  const [itemWriteError, setItemWriteError] = useState<{ date: string; message: string } | null>(null);
+  const saveItemLog = async (save: () => Promise<unknown>) => {
+    setItemWriteError(null);
+    try {
+      await save();
+      return true;
+    } catch (error) {
+      setItemWriteError({
+        date: dateString,
+        message: error instanceof Error ? error.message : "Could not save the tracked item. Try again.",
+      });
+      return false;
+    }
+  };
 
   const fillFromYesterday = async () => {
     setIsFilling(true);
@@ -206,9 +274,7 @@ export function DietaryTab() {
       // selectedDate is already local time. Parsing its YYYY-MM-DD string with
       // new Date() treats it as UTC and can skip an extra day in US time zones.
       const yesterday = format(subDays(selectedDate, 1), "yyyy-MM-dd");
-      await fillFromDate(yesterday, enabledSupplements);
-    } catch (err) {
-      console.error("Failed to fill from yesterday:", err);
+      await saveItemLog(() => fillFromDate(yesterday, enabledSupplements));
     } finally {
       setIsFilling(false);
     }
@@ -222,14 +288,8 @@ export function DietaryTab() {
         key={item.id}
         item={item}
         log={itemLogs[item.id]}
-        onSetDoses={(doses) => {
-          setDosesTaken(item, doses).catch(() => {
-            // Hook rolls the checkbox back on failure.
-          });
-        }}
-        onSetAmount={(amount) => {
-          setDayLog(item.id, amount, amount > 0 ? 1 : 0).catch(() => {});
-        }}
+        onSetDoses={(doses, remainingAmount) => saveItemLog(() => setDosesTaken(item, doses, remainingAmount))}
+        onSetAmount={(amount) => saveItemLog(() => setDayLog(item.id, amount))}
       />
     ));
 
@@ -250,6 +310,19 @@ export function DietaryTab() {
         </div>
       )}
 
+      {(mealsError || logsError) && (
+        <div role="alert" className="flex items-center justify-between gap-2 rounded-lg border p-3 text-sm text-destructive">
+          <span>{mealsError ?? logsError}</span>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => { void Promise.all([refetchMeals(), refetchLogs()]); }}
+          >
+            Refresh
+          </Button>
+        </div>
+      )}
+
       {/* Nutrition Summary */}
       <NutritionSummary logs={logs} />
 
@@ -261,10 +334,14 @@ export function DietaryTab() {
           logs={getLogsByMealId(meal.id)}
           isLoading={isLoading}
           onAddLog={(foodId, servings) => addLog(foodId, meal.id, servings)}
+          onAddLogs={(items) => addLogs(meal.id, items)}
           onUpdateLog={updateLog}
           onDeleteLog={deleteLog}
           onUpdateMeal={(updates) => updateMeal(meal.id, updates)}
-          onDeleteMeal={() => deleteMeal(meal.id)}
+          onDeleteMeal={async () => {
+            await deleteMeal(meal.id);
+            await refetchLogs();
+          }}
         />
       ))}
 
@@ -274,7 +351,7 @@ export function DietaryTab() {
           <p className="text-sm text-muted-foreground mb-4">
             No meals logged for this day
           </p>
-          <Button onClick={addMeal} variant="outline">
+          <Button onClick={() => { void addMeal().catch(() => {}); }} variant="outline">
             <Plus className="h-4 w-4 mr-2" />
             Add Meal
           </Button>
@@ -283,7 +360,7 @@ export function DietaryTab() {
 
       {/* Add Meal Button (when meals exist) */}
       {meals.length > 0 && (
-        <Button onClick={addMeal} variant="outline" className="w-full">
+        <Button onClick={() => { void addMeal().catch(() => {}); }} variant="outline" className="w-full">
           <Plus className="h-4 w-4 mr-2" />
           Add Meal
         </Button>
@@ -291,7 +368,16 @@ export function DietaryTab() {
 
       {/* Medications — only rendered when you actually take some, so the
           section stays out of the way otherwise. */}
-      {itemsAvailable && enabledMedications.length > 0 && (
+      {itemsAvailable && itemLogReadError && (
+        <div role="alert" className="text-sm text-destructive">
+          {itemLogReadError}{" "}
+          <button type="button" className="underline" onClick={() => refetchItemLogs()}>Retry</button>
+        </div>
+      )}
+      {itemWriteError?.date === dateString && (
+        <p role="alert" className="text-sm text-destructive">{itemWriteError.message}</p>
+      )}
+      {itemsAvailable && itemLogsReady && enabledMedications.length > 0 && (
         <div className="space-y-2">
           <span className="text-sm font-medium text-muted-foreground">
             Medications
@@ -306,7 +392,7 @@ export function DietaryTab() {
           <span className="text-sm font-medium text-muted-foreground">
             Daily Supplements
           </span>
-          {enabledSupplements.length > 0 && (
+          {itemLogsReady && enabledSupplements.length > 0 && (
             <Button
               variant="outline"
               size="sm"
@@ -320,13 +406,13 @@ export function DietaryTab() {
           )}
         </div>
 
-        {isItemsLoading ? (
+        {isItemsLoading || (itemsAvailable && !itemLogsReady && !itemLogReadError) ? (
           <div className="rounded-lg border bg-card px-4 py-3 text-center">
             <span className="text-sm text-muted-foreground">
               Loading supplements...
             </span>
           </div>
-        ) : enabledSupplements.length === 0 ? (
+        ) : itemLogReadError ? null : enabledSupplements.length === 0 ? (
           <div className="rounded-lg border-2 border-dashed p-4 text-center">
             <p className="text-sm text-muted-foreground">
               No supplements tracked. Add some in Settings.

@@ -12,6 +12,13 @@ export interface ExerciseLogWithDetails extends ExerciseLog {
 // Re-export for backwards compatibility
 export type ExerciseSetWithDetails = ExerciseSet;
 
+function workoutWriteError(error: { code?: string; message: string }): Error {
+  if (error.code === "PGRST202" || error.code === "42883") {
+    return new Error("Workout logging needs the database migration sql/add_workout_set_operations.sql. Contact support.");
+  }
+  return new Error(error.message);
+}
+
 export function useExerciseLogs(date: string) {
   const [logs, setLogs] = useState<ExerciseLogWithDetails[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -56,44 +63,13 @@ export function useExerciseLogs(date: string) {
   const addLog = async (exerciseId: string, sessionId?: string) => {
     setError(null);
     try {
-      const { data: { session } } = await supabase.auth.getSession();
-      const user = session?.user;
-      if (!user) throw new Error("Not authenticated");
-
-      // Create the exercise log
-      const { data: logData, error: logError } = await supabase
-        .from("exercise_logs")
-        .insert({
-          user_id: user.id,
-          date,
-          exercise_id: exerciseId,
-          session_id: sessionId || null,
-        })
-        .select(`
-          *,
-          exercise:exercises (*)
-        `)
-        .single();
-
-      if (logError) throw logError;
-
-      // Create the first set
-      const { data: setData, error: setError } = await supabase
-        .from("exercise_sets")
-        .insert({
-          log_id: logData.id,
-          set_number: 1,
-          is_warmup: false,
-        })
-        .select()
-        .single();
-
-      if (setError) throw setError;
-
-      const newLog: ExerciseLogWithDetails = {
-        ...logData,
-        sets: [setData],
-      };
+      const { data, error } = await supabase.rpc("create_workout_exercise", {
+        p_date: date,
+        p_exercise_id: exerciseId,
+        p_session_id: sessionId ?? null,
+      });
+      if (error) throw workoutWriteError(error);
+      const newLog = data as ExerciseLogWithDetails;
 
       setLogs((prev) => [...prev, newLog]);
       return newLog;
@@ -126,27 +102,16 @@ export function useExerciseLogs(date: string) {
   const addSet = async (logId: string) => {
     setError(null);
     try {
-      const log = logs.find((l) => l.id === logId);
-      if (!log) throw new Error("Log not found");
-
-      const nextSetNumber = log.sets.length + 1;
-
       const { data, error } = await supabase
-        .from("exercise_sets")
-        .insert({
-          log_id: logId,
-          set_number: nextSetNumber,
-          is_warmup: false,
-        })
-        .select()
+        .rpc("append_workout_set", { p_log_id: logId })
         .single();
 
-      if (error) throw error;
+      if (error) throw workoutWriteError(error);
 
       setLogs((prev) =>
         prev.map((l) =>
           l.id === logId
-            ? { ...l, sets: [...l.sets, data as ExerciseSetWithDetails] }
+            ? { ...l, sets: [...l.sets, data as ExerciseSetWithDetails].sort((a, b) => a.set_number - b.set_number) }
             : l
         )
       );
@@ -191,46 +156,18 @@ export function useExerciseLogs(date: string) {
   const deleteSet = async (logId: string, setId: string) => {
     setError(null);
     try {
-      const log = logs.find((l) => l.id === logId);
-      if (!log) throw new Error("Log not found");
-
-      // If this is the last set, delete the whole log
-      if (log.sets.length <= 1) {
-        await deleteLog(logId);
-        return;
-      }
-
-      const { error } = await supabase
-        .from("exercise_sets")
-        .delete()
-        .eq("id", setId);
-
-      if (error) throw error;
-
-      // Update set numbers for remaining sets
-      const remainingSets = log.sets
-        .filter((s) => s.id !== setId)
-        .map((s, idx) => ({ ...s, set_number: idx + 1 }));
-
-      // Update set numbers in database (only for sets that need renumbering)
-      const updatePromises = remainingSets
-        .filter((set, idx) => {
-          const originalSet = log.sets.find((s) => s.id === set.id);
-          return originalSet && originalSet.set_number !== idx + 1;
-        })
-        .map((set) =>
-          supabase
-            .from("exercise_sets")
-            .update({ set_number: set.set_number })
-            .eq("id", set.id)
-        );
-
-      await Promise.all(updatePromises);
+      const { data: logDeleted, error } = await supabase.rpc("remove_workout_set", {
+        p_log_id: logId,
+        p_set_id: setId,
+      });
+      if (error) throw workoutWriteError(error);
 
       setLogs((prev) =>
-        prev.map((l) =>
-          l.id === logId ? { ...l, sets: remainingSets } : l
-        )
+        logDeleted
+          ? prev.filter((log) => log.id !== logId)
+          : prev.map((log) => log.id === logId
+            ? { ...log, sets: log.sets.filter((set) => set.id !== setId) }
+            : log)
       );
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to delete set";

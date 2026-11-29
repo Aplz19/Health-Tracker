@@ -7,15 +7,20 @@ import type { WhoopDayData } from "./types";
 // Older writers keyed rows by either the UTC or local cycle start. Look up
 // both the stored key and the possible UTC wake instants for this local range.
 export async function loadStoredRows(db: SupabaseClient, start: string, end: string, userId?: string) {
-  const first = addDays(start, -1);
-  const after = addDays(end, 2);
+  const first = start === "0001-01-01" ? start : addDays(start, -1);
   const wake = "raw_data->sleep->>end";
+  const after = end < "9999-12-30" ? addDays(end, 2) : null;
+  // The usual exclusive upper bound needs a representable ISO date. At the
+  // civil-calendar limit use the last date, with a text bound covering times
+  // on that date for the JSON wake timestamp.
+  const beforeDate = after ? `date.lt.${after}` : "date.lte.9999-12-31";
+  const beforeWake = after ? `${wake}.lt.${after}` : `${wake}.lt.9999-12-31Z`;
   let query = db.from("whoop_data").select("*").or(
-    `and(date.gte.${first},date.lt.${after}),and(${wake}.gte.${first},${wake}.lt.${after})`
+    `and(date.gte.${first},${beforeDate}),and(${wake}.gte.${first},${beforeWake})`
   );
   // Browser callers use the session and RLS. Privileged callers pass the user.
   if (userId !== undefined) query = query.eq("user_id", userId);
-  query = query.order("date");
+  query = query.order("date").order("id");
   const rows: WhoopDayData[] = [];
   for (let offset = 0; ; offset += 200) {
     const { data, error } = await query.range(offset, offset + 199);

@@ -1,9 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useMemo } from "react";
 import { supabase } from "@/lib/supabase/client";
-import { getCached, hasCached, setCached } from "@/lib/client-cache";
-import { getAnalyticsWindow, type TimeRange } from "@/hooks/use-analytics";
+import { useAuth } from "@/contexts/auth-context";
+import { useAnalyticsQuery } from "@/hooks/use-analytics-query";
+import { readPages } from "@/lib/supabase/read-pages";
+import type { AnalyticsWindow } from "@/hooks/use-analytics";
 import { isBooleanChoice, isHabitOccurrence } from "@/lib/habits/logic";
 import type { HabitLog, ResolvedHabit } from "@/types/habits";
 
@@ -14,7 +16,7 @@ import type { HabitLog, ResolvedHabit } from "@/types/habits";
  * out in the last 90?" is the question this answers, and a count plus the
  * denominator answers it more honestly than a sparkline would.
  *
- * Uses the same window as every other analytics view (see getAnalyticsWindow),
+ * Uses the same window as every other analytics view,
  * so it never disagrees with the charts and never counts the partial current
  * day.
  */
@@ -44,46 +46,26 @@ export interface HabitDashboardEntry {
   totalDays: number;
 }
 
-export function useHabitDashboard(range: TimeRange, habits: ResolvedHabit[]) {
-  const { startDate, endDate, days } = useMemo(() => getAnalyticsWindow(range), [range]);
-  const cacheKey = `habit-dashboard:${range}`;
+export function useHabitDashboard({ startDate, endDate, days }: AnalyticsWindow, habits: ResolvedHabit[]) {
+  const { user } = useAuth();
+  const userId = user?.id;
+  const cacheKey = userId ? `habit-dashboard:${userId}:${startDate}:${endDate}` : null;
 
-  const [logs, setLogs] = useState<HabitLog[]>(() => getCached<HabitLog[]>(cacheKey) ?? []);
-  const [isLoading, setIsLoading] = useState(() => !hasCached(cacheKey));
-  const [error, setError] = useState<string | null>(null);
-
-  const fetchLogs = useCallback(async () => {
-    if (!hasCached(cacheKey)) setIsLoading(true);
-    try {
-      const { data: { session } } = await supabase.auth.getSession();
-      const user = session?.user;
-      if (!user) throw new Error("Not authenticated");
-
-      const { data, error: queryError } = await supabase
+  const fetchLogs = useCallback(async (signal: AbortSignal): Promise<HabitLog[]> => {
+    if (!userId) throw new Error("Not authenticated");
+    return readPages("habit logs", (from, to) => supabase
         .from("habit_logs")
         .select("*")
-        .eq("user_id", user.id)
+        .eq("user_id", userId)
         .gte("date", startDate)
-        .lte("date", endDate);
-
-      if (queryError) throw queryError;
-      const rows = (data ?? []) as HabitLog[];
-      setCached(cacheKey, rows);
-      setLogs(rows);
-      setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load habit counts");
-    } finally {
-      setIsLoading(false);
-    }
-  }, [cacheKey, startDate, endDate]);
-
-  useEffect(() => {
-    void fetchLogs();
-  }, [fetchLogs]);
+        .lte("date", endDate)
+        .order("id").range(from, to).abortSignal(signal));
+  }, [userId, startDate, endDate]);
+  const { data: logs, isLoading, error, refetch } = useAnalyticsQuery(cacheKey, fetchLogs);
 
   const entries = useMemo<HabitDashboardEntry[]>(() => {
     const byHabit = new Map<string, HabitLog[]>();
+    if (!logs) return [];
     for (const log of logs) {
       const list = byHabit.get(log.habit_key);
       if (list) list.push(log);
@@ -117,5 +99,5 @@ export function useHabitDashboard(range: TimeRange, habits: ResolvedHabit[]) {
     });
   }, [logs, habits, days]);
 
-  return { entries, isLoading, error, refetch: fetchLogs, startDate, endDate, totalDays: days };
+  return { entries, isLoading, error, refetch, startDate, endDate, totalDays: days };
 }

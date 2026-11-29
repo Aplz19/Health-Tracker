@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
+import { disconnectWhoop } from "@/lib/whoop/disconnect-client";
 
 interface WhoopStatus {
   connected: boolean;
@@ -13,13 +14,18 @@ export function useWhoopStatus() {
   const [status, setStatus] = useState<WhoopStatus>({ connected: false });
   const [isLoading, setIsLoading] = useState(true);
 
+  const statusReadVersion = useRef(0);
+  const disconnectPending = useRef(false);
+  const [isDisconnecting, setIsDisconnecting] = useState(false);
+
   const checkStatus = useCallback(async () => {
+    const version = ++statusReadVersion.current;
     try {
       const response = await fetch("/api/whoop/status");
       const data = await response.json();
-      setStatus(data);
+      if (statusReadVersion.current === version) setStatus(data);
     } catch {
-      setStatus({ connected: false, error: "Failed to check status" });
+      if (statusReadVersion.current === version) setStatus({ connected: false, error: "Failed to check status" });
     } finally {
       setIsLoading(false);
     }
@@ -31,11 +37,19 @@ export function useWhoopStatus() {
   }, []);
 
   const disconnect = useCallback(async () => {
+    if (disconnectPending.current) return;
+    disconnectPending.current = true;
+    setIsDisconnecting(true);
     try {
-      await fetch("/api/whoop/disconnect", { method: "POST" });
+      await disconnectWhoop();
+      statusReadVersion.current++;
       setStatus({ connected: false });
     } catch {
-      console.error("Failed to disconnect");
+      statusReadVersion.current++;
+      setStatus((current) => ({ ...current, error: "Could not disconnect WHOOP. Try again." }));
+    } finally {
+      disconnectPending.current = false;
+      setIsDisconnecting(false);
     }
   }, []);
 
@@ -46,6 +60,7 @@ export function useWhoopStatus() {
   return {
     isConnected: status.connected,
     isLoading,
+    isDisconnecting,
     error: status.error,
     connect,
     disconnect,

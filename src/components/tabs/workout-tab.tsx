@@ -290,9 +290,13 @@ function ExerciseCard({
 
 export function WorkoutTab() {
   const { selectedDate } = useDate();
+  return <WorkoutDay key={format(selectedDate, "yyyy-MM-dd")} selectedDate={selectedDate} />;
+}
+
+function WorkoutDay({ selectedDate }: { selectedDate: Date }) {
   const dateString = format(selectedDate, "yyyy-MM-dd");
 
-  const { logs, isLoading: isExerciseLoading, addLog, deleteLog, addSet, updateSet, deleteSet, refetch: refetchLogs } =
+  const { logs, error: exerciseError, isLoading: isExerciseLoading, addLog, deleteLog, addSet, updateSet, deleteSet, refetch: refetchLogs } =
     useExerciseLogs(dateString);
 
   // What was done last time for each exercise in today's session, shown as
@@ -341,7 +345,7 @@ export function WorkoutTab() {
     await addCardioSession(exerciseType);
   };
 
-  const handleCreateWorkout = async (name: string, startTime: string) => {
+  const handleCreateWorkout = async (name: string, startTime: string | null) => {
     await startSession(name, startTime);
   };
 
@@ -364,6 +368,8 @@ export function WorkoutTab() {
       <div className="text-center text-sm text-muted-foreground">
         {format(selectedDate, "EEEE, MMMM d, yyyy")}
       </div>
+
+      {exerciseError && <p role="alert" className="text-sm text-destructive">{exerciseError}</p>}
 
       {/* Header with Add Workout button */}
       <div className="flex items-center justify-between">
@@ -419,9 +425,9 @@ export function WorkoutTab() {
                 <ExerciseCard
                   log={log}
                   lastPerformance={lastPerformance[log.exercise_id]}
-                  onAddSet={() => addSet(log.id)}
+                  onAddSet={() => { void addSet(log.id).catch(() => {}); }}
                   onUpdateSet={updateSet}
-                  onDeleteSet={(setId) => deleteSet(log.id, setId)}
+                  onDeleteSet={(setId) => { void deleteSet(log.id, setId).catch(() => {}); }}
                   onDeleteLog={() => deleteLog(log.id)}
                 />
               )}
@@ -443,6 +449,7 @@ export function WorkoutTab() {
       {isWorkoutDialogOpen && (
         <AddWorkoutDialog
           open
+          selectedDate={selectedDate}
           onOpenChange={setIsWorkoutDialogOpen}
           onConfirm={handleCreateWorkout}
         />

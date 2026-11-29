@@ -1,51 +1,32 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createServerClient } from "@supabase/ssr";
 import { syncDailySummary } from "@/lib/daily-summary/aggregate";
-import { getServerSupabase } from "@/lib/supabase/server";
-
-// Helper to get user from request cookies
-async function getUserFromRequest(request: NextRequest) {
-  const serverSupabase = createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-    {
-      cookies: {
-        get(name: string) {
-          return request.cookies.get(name)?.value;
-        },
-      },
-    }
-  );
-  const { data: { user } } = await serverSupabase.auth.getUser();
-  return user;
-}
+import { dateRange, isCalendarDate } from "@/lib/daily-summary/date";
+import { getRequestSupabase } from "@/lib/supabase/request";
 
 // GET - Fetch existing summary for a date
 export async function GET(request: NextRequest) {
-  const user = await getUserFromRequest(request);
-  if (!user) {
+  const supabase = getRequestSupabase(request);
+  const { data: { user }, error: authError } = await supabase.auth.getUser();
+  if (authError || !user) {
     return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
   }
 
   const searchParams = request.nextUrl.searchParams;
   const date = searchParams.get("date");
 
-  if (!date) {
-    return NextResponse.json({ error: "Date parameter required" }, { status: 400 });
+  if (!isCalendarDate(date)) {
+    return NextResponse.json({ error: "Date must be a valid YYYY-MM-DD date" }, { status: 400 });
   }
 
   try {
-    const supabase = getServerSupabase();
     const { data, error } = await supabase
       .from("daily_summaries")
       .select("*")
       .eq("date", date)
       .eq("user_id", user.id)
-      .single();
+      .maybeSingle();
 
-    if (error && error.code !== "PGRST116") {
-      throw error;
-    }
+    if (error) throw error;
 
     return NextResponse.json({ summary: data || null });
   } catch (err) {
@@ -56,37 +37,45 @@ export async function GET(request: NextRequest) {
 
 // POST - Generate/update summary for a date (or date range)
 export async function POST(request: NextRequest) {
-  const user = await getUserFromRequest(request);
-  if (!user) {
+  const { data: { user }, error: authError } = await getRequestSupabase(request).auth.getUser();
+  if (authError || !user) {
     return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
   }
 
+  let body: unknown;
   try {
-    const body = await request.json();
-    const { date, startDate, endDate } = body;
+    body = await request.json();
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return NextResponse.json({ error: "Date or date range required" }, { status: 400 });
+  }
+  const { date, startDate, endDate } = body as Record<string, unknown>;
 
-    // Single date sync
-    if (date) {
+  try {
+    if (date !== undefined) {
+      if (!isCalendarDate(date)) {
+        return NextResponse.json({ error: "Date must be a valid YYYY-MM-DD date" }, { status: 400 });
+      }
       const data = await syncDailySummary(date, user.id);
       return NextResponse.json({ success: true, summary: data });
     }
 
-    // Date range sync
-    if (startDate && endDate) {
-      const start = new Date(startDate);
-      const end = new Date(endDate);
-      const results = [];
-
-      for (let d = start; d <= end; d.setDate(d.getDate() + 1)) {
-        const dateStr = d.toISOString().split("T")[0];
-        const data = await syncDailySummary(dateStr, user.id);
-        results.push(data);
-      }
-
-      return NextResponse.json({ success: true, count: results.length, summaries: results });
+    if (!isCalendarDate(startDate) || !isCalendarDate(endDate) || startDate > endDate) {
+      return NextResponse.json({ error: "Provide valid YYYY-MM-DD range bounds in ascending order" }, { status: 400 });
     }
 
-    return NextResponse.json({ error: "Date or date range required" }, { status: 400 });
+    let dates: string[];
+    try {
+      dates = dateRange(startDate, endDate);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Invalid date range";
+      return NextResponse.json({ error: message }, { status: 400 });
+    }
+    const results = [];
+    for (const day of dates) results.push(await syncDailySummary(day, user.id));
+    return NextResponse.json({ success: true, count: results.length, summaries: results });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Failed to sync summary";
     return NextResponse.json({ error: message }, { status: 500 });

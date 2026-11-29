@@ -19,6 +19,8 @@ export function WhoopTab() {
   const {
     isConnected,
     isLoading: isStatusLoading,
+    isDisconnecting,
+    error: statusError,
     connect,
     disconnect,
     refetch: refetchStatus,
@@ -75,12 +77,14 @@ export function WhoopTab() {
           </p>
           <WhoopConnectButton
             isConnected={false}
-            isLoading={isStatusLoading}
+            isLoading={isStatusLoading || isDisconnecting}
             onConnect={connect}
             onDisconnect={disconnect}
           />
         </section>
       )}
+
+      {statusError && <p role="alert" className="rounded-lg border p-3 text-sm text-destructive">{statusError}</p>}
 
       {/* Connected State */}
       {!isLoading && isConnected && (
@@ -137,7 +141,7 @@ export function WhoopTab() {
           <div className="flex justify-center pt-2">
             <WhoopConnectButton
               isConnected={true}
-              isLoading={isStatusLoading}
+              isLoading={isStatusLoading || isDisconnecting}
               isSyncing={isSyncing}
               onConnect={connect}
               onDisconnect={disconnect}

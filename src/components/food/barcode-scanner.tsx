@@ -15,6 +15,7 @@ import type { TransformedOFFFood } from "@/lib/openfoodfacts/types";
 interface BarcodeScannerProps {
   open: boolean;
   onClose: () => void;
+  onCreateFood?: () => void;
   /**
    * Persist the scanned food. May be async — the scanner awaits it and blocks
    * dismissal until it settles, so the save can't be lost by closing early.
@@ -30,6 +31,7 @@ type ScanState =
   | { type: "saving"; food: TransformedOFFFood }
   | { type: "save_error"; food: TransformedOFFFood; message: string }
   | { type: "not_found"; barcode: string }
+  | { type: "insufficient_nutrition"; message: string }
   | { type: "permission_denied" }
   | { type: "error"; message: string };
 
@@ -39,7 +41,7 @@ const CONFIRMATION_THRESHOLD = 2;
 
 type DetectHandler = Parameters<typeof Quagga.onDetected>[0];
 
-export function BarcodeScanner({ open, onClose, onFoodFound }: BarcodeScannerProps) {
+export function BarcodeScanner({ open, onClose, onCreateFood, onFoodFound }: BarcodeScannerProps) {
   const [scanState, setScanState] = useState<ScanState>({ type: "initializing" });
   const scannerRef = useRef<HTMLDivElement>(null);
   const hasStartedRef = useRef(false);
@@ -54,7 +56,10 @@ export function BarcodeScanner({ open, onClose, onFoodFound }: BarcodeScannerPro
       const response = await fetch(`/api/food/barcode?barcode=${encodeURIComponent(barcode)}`);
       const data = await response.json();
 
-      if (data.found && data.food) {
+      if (!response.ok) throw new Error(data.error || "Failed to look up the barcode");
+      if (data.code === "insufficient_nutrition") {
+        setScanState({ type: "insufficient_nutrition", message: data.error });
+      } else if (data.found && data.food) {
         setScanState({ type: "found", food: data.food });
       } else {
         setScanState({ type: "not_found", barcode });
@@ -428,6 +433,22 @@ export function BarcodeScanner({ open, onClose, onFoodFound }: BarcodeScannerPro
               <Button onClick={handleRetry} className="w-full">
                 Scan Another
               </Button>
+            </div>
+          )}
+
+          {scanState.type === "insufficient_nutrition" && (
+            <div className="space-y-4">
+              <div role="alert" className="rounded-lg border p-4">
+                <p className="font-medium">Nutrition information is incomplete</p>
+                <p className="text-sm text-muted-foreground">{scanState.message}</p>
+                {!onCreateFood && (
+                  <p className="mt-2 text-sm text-muted-foreground">
+                    Open Food Library and choose Create Food to enter it manually.
+                  </p>
+                )}
+              </div>
+              {onCreateFood && <Button onClick={onCreateFood} className="w-full">Create Food</Button>}
+              <Button onClick={handleRetry} variant="outline" className="w-full">Scan Another</Button>
             </div>
           )}
 

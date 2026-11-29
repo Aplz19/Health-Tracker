@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { supabase } from "@/lib/supabase/client";
 import { getCached, setCached } from "@/lib/client-cache";
 import { isMissingSchemaError } from "@/lib/habits/logic";
@@ -17,6 +17,8 @@ export function useDailyNote(date: string) {
   );
   const [available, setAvailable] = useState<boolean>(false);
   const [isLoading, setIsLoading] = useState(true);
+  const [saveError, setSaveError] = useState(false);
+  const pendingSave = useRef(Promise.resolve());
 
   useEffect(() => {
     let cancelled = false;
@@ -69,36 +71,40 @@ export function useDailyNote(date: string) {
   const setNote = useCallback(
     (value: string) => {
       setNoteState(value);
-      setCached(cacheKey, value);
     },
-    [cacheKey]
+    []
   );
 
   // Persist (call on blur). Optimistic state is already set via setNote.
   const saveNote = useCallback(
-    async (value: string) => {
-      if (!available) return;
-      try {
-        const { data: { session } } = await supabase.auth.getSession();
-        const user = session?.user;
-        if (!user) return;
+    (value: string) => {
+      if (!available || isLoading) return;
+      pendingSave.current = pendingSave.current.then(async () => {
+        setSaveError(false);
+        try {
+          const { data: { session } } = await supabase.auth.getSession();
+          const user = session?.user;
+          if (!user) throw new Error("Not authenticated");
 
-        const { error } = await supabase.from("daily_notes").upsert(
-          {
-            user_id: user.id,
-            date,
-            note: value,
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: "user_id,date" }
-        );
-        if (error) console.error("Failed to save daily note:", error);
-      } catch (err) {
-        console.error("Failed to save daily note:", err);
-      }
+          const { error } = await supabase.from("daily_notes").upsert(
+            {
+              user_id: user.id,
+              date,
+              note: value,
+              updated_at: new Date().toISOString(),
+            },
+            { onConflict: "user_id,date" }
+          );
+          if (error) throw error;
+          setCached(cacheKey, value);
+        } catch {
+          setSaveError(true);
+        }
+      });
+      return pendingSave.current;
     },
-    [available, date]
+    [available, cacheKey, date, isLoading]
   );
 
-  return { note, setNote, saveNote, available, isLoading };
+  return { note, setNote, saveNote, available, isLoading, saveError };
 }

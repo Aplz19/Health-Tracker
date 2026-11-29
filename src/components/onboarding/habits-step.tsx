@@ -5,11 +5,11 @@ import { Button } from "@/components/ui/button";
 
 interface HabitsStepProps {
   onNext: () => void;
-  onSkip: () => void;
   isLastStep?: boolean;
+  isSaving?: boolean;
 }
 
-export function HabitsStep({ onNext, isLastStep }: HabitsStepProps) {
+export function HabitsStep({ onNext, isLastStep, isSaving }: HabitsStepProps) {
   // Placeholder habits for display
   const placeholderHabits = [
     { name: "Morning Workout", icon: "💪" },
@@ -60,8 +60,8 @@ export function HabitsStep({ onNext, isLastStep }: HabitsStepProps) {
 
       {/* Finish button */}
       <div className="flex justify-center pt-4">
-        <Button size="lg" onClick={onNext} className="gap-2 px-8">
-          {isLastStep ? (
+        <Button size="lg" onClick={onNext} disabled={isSaving} className="gap-2 px-8">
+          {isSaving ? "Saving..." : isLastStep ? (
             <>
               <Sparkles className="w-4 h-4" />
               Get Started

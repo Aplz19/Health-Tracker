@@ -83,53 +83,20 @@ export function useSavedMealPresets() {
     fetchPresets();
   }, [fetchPresets]);
 
-  // Create or replace a preset with a bounded number of database requests.
-  // The legacy implementation refetched the full preset graph after every
-  // individual item delete/insert, making an N-item edit roughly 2N queries.
   const savePreset = async (
     name: string,
     items: Array<{ foodId: string; servings: number }>,
     presetId?: string
   ): Promise<void> => {
-    const { data: { session } } = await supabase.auth.getSession();
-    const user = session?.user;
-    if (!user) throw new Error("Not authenticated");
-
-    let id = presetId;
-    if (id) {
-      const { error } = await supabase
-        .from("saved_meal_presets")
-        .update({ name, updated_at: new Date().toISOString() })
-        .eq("id", id)
-        .eq("user_id", user.id);
-      if (error) throw error;
-
-      const { error: deleteError } = await supabase
-        .from("saved_meal_preset_items")
-        .delete()
-        .eq("preset_id", id);
-      if (deleteError) throw deleteError;
-    } else {
-      const { data, error } = await supabase
-        .from("saved_meal_presets")
-        .insert({ user_id: user.id, name })
-        .select("id")
-        .single();
-      if (error) throw error;
-      id = data.id;
+    const { error } = await supabase.rpc("save_my_meal_preset", {
+      preset_id_param: presetId ?? null,
+      preset_name: name,
+      preset_items: items.map(({ foodId, servings }) => ({ food_id: foodId, servings })),
+    });
+    if (error?.code === "PGRST202") {
+      throw new Error("Saved meal storage needs the sql/add_atomic_saved_meal_presets.sql migration.");
     }
-
-    if (items.length > 0) {
-      const { error } = await supabase.from("saved_meal_preset_items").insert(
-        items.map((item, sortOrder) => ({
-          preset_id: id!,
-          food_id: item.foodId,
-          servings: item.servings,
-          sort_order: sortOrder,
-        }))
-      );
-      if (error) throw error;
-    }
+    if (error) throw new Error(error.message);
 
     await fetchPresets();
   };

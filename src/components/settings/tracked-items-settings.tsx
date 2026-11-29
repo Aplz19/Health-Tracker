@@ -13,6 +13,7 @@ import {
   type TrackedItemKind,
 } from "@/hooks/use-tracked-items";
 import { SUPPLEMENT_DEFINITIONS } from "@/lib/supplements/config";
+import { parseDosesPerDay, parseTrackedDose } from "@/lib/supplements/inputs";
 
 // Manage supplements and medications. Both live in one table with a `kind`
 // discriminator, so this is one component with two sections rather than two
@@ -31,13 +32,22 @@ function ItemRow({
   onDelete,
 }: {
   item: TrackedItem;
-  onUpdate: (updates: Partial<TrackedItem>) => void;
-  onDelete: () => void;
+  onUpdate: (updates: Partial<TrackedItem>) => Promise<void>;
+  onDelete: () => Promise<void>;
 }) {
   const { Icon, color } = itemIcon(item);
   const [expanded, setExpanded] = useState(false);
   const [dose, setDose] = useState(String(item.dose_amount ?? ""));
   const [perDay, setPerDay] = useState(String(item.doses_per_day));
+  const [error, setError] = useState<string | null>(null);
+  const save = async (change: () => Promise<void>) => {
+    setError(null);
+    try {
+      await change();
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Could not save tracking settings. Try again.");
+    }
+  };
 
   const isMedication = item.kind === "medication";
 
@@ -57,7 +67,7 @@ function ItemRow({
         </button>
         <Switch
           checked={item.is_enabled}
-          onCheckedChange={(checked) => onUpdate({ is_enabled: checked })}
+          onCheckedChange={(checked) => save(() => onUpdate({ is_enabled: checked }))}
           aria-label={"Track " + item.name}
         />
       </div>
@@ -74,7 +84,7 @@ function ItemRow({
                 value={dose}
                 onChange={(e) => setDose(e.target.value)}
                 onBlur={() =>
-                  onUpdate({ dose_amount: dose ? parseFloat(dose) : null })
+                  save(() => onUpdate({ dose_amount: parseTrackedDose(dose) }))
                 }
                 className="mt-1 h-8"
                 min={0}
@@ -87,7 +97,7 @@ function ItemRow({
                 value={perDay}
                 onChange={(e) => setPerDay(e.target.value)}
                 onBlur={() =>
-                  onUpdate({ doses_per_day: Math.max(0, parseInt(perDay) || 1) })
+                  save(() => onUpdate({ doses_per_day: parseDosesPerDay(perDay) }))
                 }
                 className="mt-1 h-8"
                 min={0}
@@ -102,7 +112,7 @@ function ItemRow({
               <Switch
                 checked={item.tracking_mode === "manual"}
                 onCheckedChange={(checked) =>
-                  onUpdate({ tracking_mode: checked ? "manual" : "goal" })
+                  save(() => onUpdate({ tracking_mode: checked ? "manual" : "goal" }))
                 }
               />
             </div>
@@ -117,13 +127,14 @@ function ItemRow({
             variant="ghost"
             size="sm"
             className="h-8 w-full text-muted-foreground hover:text-destructive"
-            onClick={onDelete}
+            onClick={() => save(onDelete)}
           >
             <Trash2 className="mr-1 h-3.5 w-3.5" />
             Delete permanently (removes its history too)
           </Button>
         </div>
       )}
+      {error && <p role="alert" className="px-4 pb-3 text-sm text-destructive">{error}</p>}
     </div>
   );
 }
@@ -147,18 +158,22 @@ function AddItemForm({
   const [dose, setDose] = useState("");
   const [perDay, setPerDay] = useState("1");
   const [isSaving, setIsSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const submit = async () => {
     if (!name.trim()) return;
     setIsSaving(true);
+    setError(null);
     try {
       await onCreate({
         name: name.trim(),
         unit: unit.trim() || "mg",
-        dose_amount: dose ? parseFloat(dose) : null,
-        doses_per_day: Math.max(0, parseInt(perDay) || 1),
+        dose_amount: parseTrackedDose(dose),
+        doses_per_day: parseDosesPerDay(perDay),
       });
       onCancel();
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Could not add tracked item. Try again.");
     } finally {
       setIsSaving(false);
     }
@@ -211,6 +226,7 @@ function AddItemForm({
           />
         </div>
       </div>
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       <div className="flex gap-2">
         <Button variant="outline" size="sm" className="flex-1" onClick={onCancel}>
           Cancel
@@ -309,12 +325,8 @@ export function TrackedItemsSettings() {
           <ItemRow
             key={item.id}
             item={item}
-            onUpdate={(updates) => {
-              updateItem(item.id, updates).catch(() => {});
-            }}
-            onDelete={() => {
-              deleteItem(item.id).catch(() => {});
-            }}
+            onUpdate={(updates) => updateItem(item.id, updates)}
+            onDelete={() => deleteItem(item.id)}
           />
         ))
       )}

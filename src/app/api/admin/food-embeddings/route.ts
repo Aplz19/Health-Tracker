@@ -76,6 +76,13 @@ export async function POST(request: Request) {
     return errorResponse("Unauthorized", 401);
   }
 
+  const cursors = new URL(request.url).searchParams.getAll("cursor");
+  const cursor = cursors[0];
+  if (cursors.length > 1 || (cursor !== undefined && cursor !== "start" &&
+      !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(cursor))) {
+    return errorResponse("Expected cursor=start or a food UUID", 400);
+  }
+
   let supabase: ReturnType<typeof getRequiredServerSupabase>;
   try {
     supabase = getRequiredServerSupabase();
@@ -85,13 +92,15 @@ export async function POST(request: Request) {
 
   let queryResult;
   try {
-    queryResult = await supabase
+    let query = supabase
       .from("foods")
       .select(FOOD_EMBEDDING_COLUMNS, { count: "exact" })
       .eq("is_active", true)
       .or(STALE_EMBEDDING_FILTER)
       .order("id", { ascending: true })
       .limit(FOOD_EMBEDDING_BATCH_LIMIT);
+    if (cursor !== undefined && cursor !== "start") query = query.gt("id", cursor);
+    queryResult = await query;
   } catch {
     return errorResponse("Food embedding query failed", 502);
   }
@@ -100,14 +109,21 @@ export async function POST(request: Request) {
   if (error) return errorResponse("Food embedding query failed", 502);
 
   const foods = (data || []) as unknown as FoodEmbeddingRow[];
+  const page = (result: FoodEmbeddingBackfillResult) => {
+    if (cursor === undefined) return result;
+    const has_more = count === null
+      ? foods.length === FOOD_EMBEDDING_BATCH_LIMIT
+      : count > foods.length;
+    return { ...result, has_more, next_cursor: foods.at(-1)?.id ?? null };
+  };
   if (foods.length === 0) {
-    return resultResponse({
+    return resultResponse(page({
       scanned: 0,
       updated: 0,
       changed: 0,
       failed: 0,
       has_more: false,
-    });
+    }));
   }
 
   const prepared = prepareFoodEmbeddingRows(foods);
@@ -116,13 +132,13 @@ export async function POST(request: Request) {
     // Exactly one OpenAI request per route call, containing at most 100 inputs.
     embeddings = await generateEmbeddings(prepared.map((item) => item.input));
   } catch {
-    return resultResponse({
+    return resultResponse(page({
       scanned: prepared.length,
       updated: 0,
       changed: 0,
       failed: prepared.length,
       has_more: true,
-    }, 502);
+    }), 502);
   }
 
   const outcomes = await mapWithConcurrency(
@@ -153,6 +169,6 @@ export async function POST(request: Request) {
   );
 
   return resultResponse(
-    summarizeFoodEmbeddingBackfill(prepared.length, count, outcomes),
+    page(summarizeFoodEmbeddingBackfill(prepared.length, count, outcomes)),
   );
 }

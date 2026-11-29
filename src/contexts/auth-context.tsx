@@ -1,8 +1,9 @@
 "use client";
 
-import { createContext, useContext, useEffect, useState, useCallback, useMemo } from "react";
+import { createContext, useContext, useEffect, useState, useCallback, useMemo, useRef } from "react";
 import { User, Session } from "@supabase/supabase-js";
 import { supabase } from "@/lib/supabase/client";
+import { accountChangeDestination } from "@/lib/supabase/account-navigation";
 import { clearClientCache } from "@/lib/client-cache";
 
 interface AuthContextType {
@@ -10,106 +11,113 @@ interface AuthContextType {
   session: Session | null;
   isLoading: boolean;
   onboardingCompleted: boolean | null;
-  signUp: (email: string, password: string) => Promise<{ error: Error | null }>;
-  signIn: (email: string, password: string) => Promise<{ error: Error | null }>;
-  signOut: () => Promise<void>;
-  completeOnboarding: () => void;
+  onboardingError: boolean;
+  retryOnboardingStatus: () => void;
+  signOut: () => Promise<{ error: Error | null }>;
+  completeOnboarding: (userId: string) => void;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
+interface OnboardingStatus {
+  userId: string;
+  completed: boolean | null;
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [user, setUser] = useState<User | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [isLoading, setIsLoading] = useState(true);
-  const [onboardingCompleted, setOnboardingCompleted] = useState<boolean | null>(null);
-
-  // Check onboarding status for a user
-  const checkOnboardingStatus = async (userId: string) => {
-    const { data, error } = await supabase
-      .from("user_profiles")
-      .select("onboarding_completed")
-      .eq("user_id", userId)
-      .single();
-
-    if (error && error.code === "PGRST116") {
-      // No profile exists - user hasn't completed onboarding
-      setOnboardingCompleted(false);
-    } else if (data) {
-      setOnboardingCompleted(data.onboarding_completed);
-    } else {
-      setOnboardingCompleted(false);
-    }
-  };
+  const [onboardingStatus, setOnboardingStatus] = useState<OnboardingStatus | null>(null);
+  const [lookupAttempt, setLookupAttempt] = useState(0);
+  const activeUserId = useRef<string | null | undefined>(undefined);
+  const user = session?.user ?? null;
+  const userId = user?.id;
 
   useEffect(() => {
-    let activeUserId: string | null = null;
-
-    // Get initial session
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      activeUserId = session?.user.id ?? null;
-      setSession(session);
-      setUser(session?.user ?? null);
-      if (session?.user) {
-        checkOnboardingStatus(session.user.id);
-      } else {
-        setOnboardingCompleted(null);
-      }
-      setIsLoading(false);
-    });
-
-    // Listen for auth changes
+    let navigating = false;
     const { data: { subscription } } = supabase.auth.onAuthStateChange(
       (_event, session) => {
+        if (navigating) return;
         const nextUserId = session?.user.id ?? null;
-        if (nextUserId !== activeUserId) {
+        const destination = accountChangeDestination(activeUserId.current, nextUserId, window.location.href);
+        activeUserId.current = nextUserId;
+
+        // Older requests can still settle after a cache clear. A fresh document
+        // gives the next account a separate module cache and React tree.
+        if (destination) {
+          navigating = true;
           clearClientCache();
-          activeUserId = nextUserId;
+          setSession(null);
+          setIsLoading(true);
+          window.location.replace(destination);
+          return;
         }
+
         setSession(session);
-        setUser(session?.user ?? null);
-        if (session?.user) {
-          checkOnboardingStatus(session.user.id);
-        } else {
-          setOnboardingCompleted(null);
-        }
+        setIsLoading(false);
       }
     );
 
     return () => subscription.unsubscribe();
   }, []);
 
-  const signUp = useCallback(async (email: string, password: string) => {
-    const { error } = await supabase.auth.signUp({ email, password });
-    return { error: error as Error | null };
-  }, []);
+  useEffect(() => {
+    if (!userId) return;
+    let cancelled = false;
 
-  const signIn = useCallback(async (email: string, password: string) => {
-    const { error } = await supabase.auth.signInWithPassword({ email, password });
-    return { error: error as Error | null };
+    const loadOnboarding = async () => {
+      let completed: boolean | null = null;
+      try {
+        const { data, error } = await supabase
+          .from("user_profiles")
+          .select("onboarding_completed")
+          .eq("user_id", userId)
+          .maybeSingle();
+        if (!error) completed = data?.onboarding_completed ?? false;
+      } catch {
+        // A failed read can be retried from the app shell.
+      }
+      if (!cancelled && activeUserId.current === userId) {
+        setOnboardingStatus({ userId, completed });
+      }
+    };
+    void loadOnboarding();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [userId, lookupAttempt]);
+
+  const retryOnboardingStatus = useCallback(() => {
+    setOnboardingStatus(null);
+    setLookupAttempt((attempt) => attempt + 1);
   }, []);
 
   const signOut = useCallback(async () => {
-    await supabase.auth.signOut();
-    clearClientCache(); // don't leak cached data across accounts
+    return supabase.auth.signOut();
   }, []);
 
-  const completeOnboarding = useCallback(() => {
-    setOnboardingCompleted(true);
+  const completeOnboarding = useCallback((completedUserId: string) => {
+    if (activeUserId.current === completedUserId) {
+      setOnboardingStatus({ userId: completedUserId, completed: true });
+    }
   }, []);
 
+  const currentStatus = onboardingStatus?.userId === userId ? onboardingStatus : null;
+  const onboardingCompleted = currentStatus?.completed ?? null;
+  const onboardingError = currentStatus?.completed === null;
   const value = useMemo(
     () => ({
       user,
       session,
       isLoading,
       onboardingCompleted,
-      signUp,
-      signIn,
+      onboardingError,
+      retryOnboardingStatus,
       signOut,
       completeOnboarding,
     }),
-    [user, session, isLoading, onboardingCompleted, signUp, signIn, signOut, completeOnboarding]
+    [user, session, isLoading, onboardingCompleted, onboardingError, retryOnboardingStatus, signOut, completeOnboarding]
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

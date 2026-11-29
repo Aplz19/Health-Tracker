@@ -13,7 +13,8 @@ export interface OFFProduct {
   product_name_en?: string;
   brands?: string;
   serving_size?: string;
-  serving_quantity?: number;
+  serving_quantity?: number | string;
+  serving_quantity_unit?: string;
 
   // Nutriments per 100g
   nutriments: OFFNutriments;
@@ -32,6 +33,7 @@ export interface OFFProduct {
 }
 
 export interface OFFNutriments {
+  [key: string]: number | undefined;
   // Energy
   "energy-kcal_100g"?: number;
   "energy-kcal_serving"?: number;

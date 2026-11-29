@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
+import { parseWhoopSyncInput } from "@/lib/whoop/sync-input";
 import { createClient } from "@supabase/supabase-js";
 import { createServerClient } from "@supabase/ssr";
 import { getValidAccessToken, fetchWorkouts } from "@/lib/whoop/client";
+import { toCachedWhoopWorkout } from "@/lib/whoop/workouts";
 
 function getSupabase() {
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -38,6 +40,11 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const input = await parseWhoopSyncInput(request, 30);
+    if (!input) {
+      return NextResponse.json({ error: "Use 1 to 730 days and a valid timezone" }, { status: 400 });
+    }
+
     const accessToken = await getValidAccessToken(user.id);
 
     if (!accessToken) {
@@ -47,14 +54,10 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Parse request body for date range
-    const body = await request.json().catch(() => ({}));
-    const days = body.days || 30;
-
     // Calculate date range
     const endDate = new Date();
     const startDate = new Date();
-    startDate.setDate(startDate.getDate() - days);
+    startDate.setDate(startDate.getDate() - input.days);
 
     const startStr = startDate.toISOString().split("T")[0];
     const endStr = endDate.toISOString().split("T")[0];
@@ -73,18 +76,7 @@ export async function POST(request: NextRequest) {
 
     // Process and store workouts
     const supabase = getSupabase();
-    const processedData = workouts.map(workout => ({
-      user_id: user.id,
-      whoop_workout_id: workout.id.toString(),
-      start_time: workout.start,
-      end_time: workout.end,
-      sport_id: workout.sport_id,
-      strain: workout.score?.strain ?? null,
-      avg_hr: workout.score?.average_heart_rate ?? null,
-      max_hr: workout.score?.max_heart_rate ?? null,
-      raw_data: workout,
-      synced_at: new Date().toISOString(),
-    }));
+    const processedData = workouts.map((workout) => toCachedWhoopWorkout(user.id, workout));
 
     // Upsert workouts into database
     const { error } = await supabase

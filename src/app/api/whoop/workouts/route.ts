@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
+import { isCalendarDate } from "@/lib/daily-summary/date";
+import { isWhoopTimeZone, whoopLocalDayBounds } from "@/lib/whoop/sync-input";
 import { createClient } from "@supabase/supabase-js";
 import { createServerClient } from "@supabase/ssr";
 
@@ -38,6 +40,10 @@ export async function GET(request: NextRequest) {
 
   const searchParams = request.nextUrl.searchParams;
   const date = searchParams.get("date");
+  const timeZone = searchParams.get("timeZone") ?? "UTC";
+  if (date !== null && (!isCalendarDate(date) || !isWhoopTimeZone(timeZone))) {
+    return NextResponse.json({ error: "Use a valid workout date and timezone" }, { status: 400 });
+  }
   const unlinkedOnly = searchParams.get("unlinked") === "true";
 
   try {
@@ -51,9 +57,8 @@ export async function GET(request: NextRequest) {
 
     // Filter by date if provided
     if (date) {
-      query = query
-        .gte("start_time", `${date}T00:00:00.000Z`)
-        .lt("start_time", `${date}T23:59:59.999Z`);
+      const { start, end } = whoopLocalDayBounds(date, timeZone);
+      query = query.gte("start_time", start).lt("start_time", end);
     }
 
     const { data: workouts, error } = await query;

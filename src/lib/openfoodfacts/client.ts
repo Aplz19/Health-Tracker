@@ -1,3 +1,4 @@
+import { parseAllServingSizes } from "../food/serving";
 import type { OFFProductResponse, OFFProduct, TransformedOFFFood } from "./types";
 
 // Use US subdomain for US-focused products
@@ -13,6 +14,13 @@ export interface BarcodeResult {
   found: boolean;
   food?: TransformedOFFFood;
   error?: string;
+  code?: "insufficient_nutrition";
+}
+
+class InsufficientNutritionError extends Error {
+  constructor() {
+    super("Open Food Facts cannot establish calories for this serving. Enter the nutrition from the package.");
+  }
 }
 
 // fetch() with an abort-based timeout so a slow OFF response can't hang us
@@ -55,105 +63,77 @@ export async function lookupBarcode(barcode: string): Promise<BarcodeResult> {
     return {
       found: false,
       error: err instanceof Error ? err.message : "Failed to parse product data",
+      ...(err instanceof InsufficientNutritionError && { code: "insufficient_nutrition" as const }),
     };
   }
 }
 
-// Transform Open Food Facts product to our format
-function transformProduct(product: OFFProduct, barcode: string): TransformedOFFFood {
-  const n = product.nutriments;
+// OFF represents the 100-unit baseline with the _100g suffix for both mass
+// and volume. serving_quantity_unit identifies the matching dimension.
+export function transformProduct(product: OFFProduct, barcode: string): TransformedOFFFood {
+  const nutrients = product.nutriments;
+  const label = product.serving_size?.trim() || null;
+  const measures = parseAllServingSizes(label ?? "", null);
+  const mass = measures.find(({ unit }) => unit === "g")?.amount ?? null;
+  const milliliters = measures.find(({ unit }) => unit === "ml")?.amount ??
+    ((measures.find(({ unit }) => unit === "l")?.amount ?? 0) * 1000 || null);
+  const quantity = Number(product.serving_quantity);
+  const normalizedUnit = product.serving_quantity_unit;
+  const normalizedQuantity = (normalizedUnit === "g" || normalizedUnit === "ml") &&
+    Number.isFinite(quantity) && quantity > 0 ? quantity : null;
+  const hasFluidOunces = measures.some(({ unit }) => unit === "fl oz");
 
-  // Get product name
-  const name = product.product_name_en || product.product_name || "Unknown Product";
+  // When OFF omitted the normalized quantity, only use a label that makes
+  // the dimension clear. Keep a separate mass for UI weight conversions.
+  const labelQuantity = hasFluidOunces && milliliters === null
+    ? null
+    : milliliters !== null && mass !== null ? null : mass ?? milliliters;
+  const baseQuantity = label ? normalizedQuantity ?? labelQuantity : 100;
+  const servingGrams = label ? mass ?? (normalizedUnit === "g" ? normalizedQuantity : null) : 100;
 
-  // Keep brand structured for display and search instead of baking it into name.
-  const brand = product.brands?.trim() || null;
+  const perServing = (key: string): number | null => {
+    const serving = label ? nutrients[`${key}_serving`] : undefined;
+    if (typeof serving === "number" && Number.isFinite(serving) && serving >= 0) return serving;
 
-  // Determine serving size
-  let servingSize = "100g";
-  let servingSizeGrams: number | null = 100;
+    const baseline = nutrients[`${key}_100g`];
+    if (typeof baseline !== "number" || !Number.isFinite(baseline) ||
+      baseline < 0 || baseQuantity === null) return null;
+    return baseline * (baseQuantity / 100);
+  };
 
-  if (product.serving_size) {
-    servingSize = product.serving_size;
-    servingSizeGrams = product.serving_quantity || parseServingGrams(product.serving_size);
-  }
-
-  // Use per-serving values if available, otherwise per 100g
-  const hasServingData = n["energy-kcal_serving"] !== undefined;
-
-  let calories: number;
-  let protein: number;
-  let totalFat: number;
-  let carbs: number;
-  let saturatedFat: number | null;
-  let fiber: number | null;
-  let sugar: number | null;
-  let sodium: number | null;
-
-  if (hasServingData && servingSizeGrams !== 100) {
-    // Use per-serving data
-    calories = n["energy-kcal_serving"] ?? 0;
-    protein = n.proteins_serving ?? 0;
-    totalFat = n.fat_serving ?? 0;
-    carbs = n.carbohydrates_serving ?? 0;
-    saturatedFat = n["saturated-fat_serving"] ?? null;
-    fiber = n.fiber_serving ?? null;
-    sugar = n.sugars_serving ?? null;
-    sodium = n.sodium_serving ? n.sodium_serving * 1000 : null; // Convert g to mg
-  } else {
-    // Use per 100g data - need to scale if serving size is different
-    const scale = servingSizeGrams ? servingSizeGrams / 100 : 1;
-
-    calories = Math.round((n["energy-kcal_100g"] ?? 0) * scale);
-    protein = Math.round(((n.proteins_100g ?? 0) * scale) * 10) / 10;
-    totalFat = Math.round(((n.fat_100g ?? 0) * scale) * 10) / 10;
-    carbs = Math.round(((n.carbohydrates_100g ?? 0) * scale) * 10) / 10;
-    saturatedFat = n["saturated-fat_100g"] ? Math.round((n["saturated-fat_100g"] * scale) * 10) / 10 : null;
-    fiber = n.fiber_100g ? Math.round((n.fiber_100g * scale) * 10) / 10 : null;
-    sugar = n.sugars_100g ? Math.round((n.sugars_100g * scale) * 10) / 10 : null;
-    sodium = n.sodium_100g ? Math.round(n.sodium_100g * scale * 1000) : null; // Convert g to mg
-  }
+  // The UI stores these micronutrients as US label percent daily values.
+  // FDA reference amounts expressed in grams.
+  const percentDailyValue = (key: string, dailyGrams: number) => {
+    const amount = perServing(key);
+    return amount === null ? null : (amount / dailyGrams) * 100;
+  };
+  const sodiumGrams = perServing("sodium");
+  const calories = perServing("energy-kcal");
+  if (calories === null) throw new InsufficientNutritionError();
 
   return {
-    name,
-    brand,
-    serving_size: servingSize,
-    serving_size_grams: servingSizeGrams,
+    name: product.product_name_en || product.product_name || "Unknown Product",
+    brand: product.brands?.trim() || null,
+    serving_size: label ?? "100 g",
+    serving_size_grams: servingGrams,
     calories,
-    protein,
-    total_fat: totalFat,
-    saturated_fat: saturatedFat,
-    trans_fat: n["trans-fat_100g"] ?? null,
-    polyunsaturated_fat: n["polyunsaturated-fat_100g"] ?? null,
-    monounsaturated_fat: n["monounsaturated-fat_100g"] ?? null,
-    sodium,
-    total_carbohydrates: carbs,
-    fiber,
-    sugar,
-    added_sugar: null, // OFF doesn't track added sugar separately
-    vitamin_a: n["vitamin-a_100g"] ?? null,
-    vitamin_c: n["vitamin-c_100g"] ?? null,
-    vitamin_d: n["vitamin-d_100g"] ?? null,
-    calcium: n.calcium_100g ?? null,
-    iron: n.iron_100g ?? null,
+    protein: perServing("proteins") ?? 0,
+    total_fat: perServing("fat") ?? 0,
+    saturated_fat: perServing("saturated-fat"),
+    trans_fat: perServing("trans-fat"),
+    polyunsaturated_fat: perServing("polyunsaturated-fat"),
+    monounsaturated_fat: perServing("monounsaturated-fat"),
+    sodium: sodiumGrams === null ? null : sodiumGrams * 1000,
+    total_carbohydrates: perServing("carbohydrates-total") ?? perServing("carbohydrates") ?? 0,
+    fiber: perServing("fiber"),
+    sugar: perServing("sugars"),
+    added_sugar: null,
+    vitamin_a: percentDailyValue("vitamin-a", 0.0009),
+    vitamin_c: percentDailyValue("vitamin-c", 0.09),
+    vitamin_d: percentDailyValue("vitamin-d", 0.00002),
+    calcium: percentDailyValue("calcium", 1.3),
+    iron: percentDailyValue("iron", 0.018),
     barcode,
     source: "openfoodfacts",
   };
-}
-
-// Parse serving size string to get grams
-function parseServingGrams(servingSize: string): number | null {
-  // Match patterns like "28g", "1 cup (240g)", "30 g", "100ml"
-  const match = servingSize.match(/(\d+(?:\.\d+)?)\s*g(?:rams?)?/i);
-  if (match) {
-    return parseFloat(match[1]);
-  }
-
-  // Match ml (assume 1ml = 1g for liquids)
-  const mlMatch = servingSize.match(/(\d+(?:\.\d+)?)\s*ml/i);
-  if (mlMatch) {
-    return parseFloat(mlMatch[1]);
-  }
-
-  return null;
 }

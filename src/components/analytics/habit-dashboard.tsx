@@ -15,9 +15,11 @@ import type { HabitDashboardEntry } from "@/hooks/use-habit-dashboard";
 interface HabitDashboardProps {
   entries: HabitDashboardEntry[];
   isLoading: boolean;
+  error: boolean;
+  onRetry: () => void;
 }
 
-export function HabitDashboard({ entries, isLoading }: HabitDashboardProps) {
+export function HabitDashboard({ entries, isLoading, error, onRetry }: HabitDashboardProps) {
   // Per-box, so several can be flipped to percentages at once.
   const [showingPercent, setShowingPercent] = useState<Set<string>>(new Set());
 
@@ -33,6 +35,15 @@ export function HabitDashboard({ entries, isLoading }: HabitDashboardProps) {
     return (
       <div className="rounded-xl border bg-card p-4">
         <div className="text-sm text-muted-foreground">Loading habits…</div>
+      </div>
+    );
+  }
+
+  if (error) {
+    return (
+      <div className="rounded-xl border bg-card p-4 text-sm">
+        <p role="alert">Could not load habit counts.</p>
+        <button type="button" className="mt-2 underline" onClick={onRetry}>Try again</button>
       </div>
     );
   }
@@ -58,6 +69,7 @@ export function HabitDashboard({ entries, isLoading }: HabitDashboardProps) {
       <div className="grid grid-cols-3 gap-2">
         {entries.map((entry) => {
           const asPercent = showingPercent.has(entry.key);
+          const hasLogs = entry.loggedDays > 0;
           // Guard the denominator rather than rendering NaN.
           const percent =
             entry.totalDays > 0
@@ -68,8 +80,11 @@ export function HabitDashboard({ entries, isLoading }: HabitDashboardProps) {
             <button
               key={entry.key}
               onClick={() => toggle(entry.key)}
+              disabled={!hasLogs}
               className="rounded-lg border bg-background p-3 text-left hover:bg-muted/50 transition-colors min-h-[76px] flex flex-col justify-between"
-              aria-label={`${entry.name}: ${entry.count} of ${entry.totalDays} days`}
+              aria-label={hasLogs
+                ? `${entry.name}: ${entry.count} of ${entry.totalDays} days`
+                : `${entry.name}: no logs in ${entry.totalDays} days`}
             >
               <div className="text-[11px] leading-tight text-muted-foreground line-clamp-2">
                 {entry.emoji ? `${entry.emoji} ` : ""}
@@ -83,7 +98,7 @@ export function HabitDashboard({ entries, isLoading }: HabitDashboardProps) {
               </div>
               <div className="mt-1">
                 <span className="text-xl font-semibold tabular-nums">
-                  {asPercent ? `${percent}%` : entry.count}
+                  {hasLogs ? (asPercent ? `${percent}%` : entry.count) : "—"}
                 </span>
                 {/* Always show the denominator: a bare count is unreadable
                     without knowing the window it came from. */}

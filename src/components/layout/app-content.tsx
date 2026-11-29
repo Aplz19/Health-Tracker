@@ -1,5 +1,6 @@
 "use client";
 
+import { useEffect } from "react";
 import { useAuth } from "@/contexts/auth-context";
 import { Header } from "@/components/layout/header";
 import { TabNavigation } from "@/components/layout/tab-navigation";
@@ -7,9 +8,14 @@ import { FoodLibraryOverlay } from "@/components/food/food-library-overlay";
 import { ExerciseLibraryOverlay } from "@/components/exercise/exercise-library-overlay";
 import { SupplementLibraryOverlay } from "@/components/supplement/supplement-library-overlay";
 import { OnboardingFlow } from "@/components/onboarding/onboarding-flow";
+import { Button } from "@/components/ui/button";
 
 export function AppContent() {
-  const { user, isLoading, onboardingCompleted, completeOnboarding } = useAuth();
+  const { user, isLoading, onboardingCompleted, onboardingError, retryOnboardingStatus, completeOnboarding } = useAuth();
+
+  useEffect(() => {
+    if (!isLoading && !user) window.location.replace("/login");
+  }, [isLoading, user]);
 
   // Still loading auth state
   if (isLoading) {
@@ -20,7 +26,6 @@ export function AppContent() {
     );
   }
 
-  // Not logged in - will be redirected by middleware
   if (!user) {
     return (
       <div className="min-h-dvh bg-background flex items-center justify-center">
@@ -34,12 +39,20 @@ export function AppContent() {
     return (
       <OnboardingFlow
         userId={user.id}
-        onComplete={completeOnboarding}
+        onComplete={() => completeOnboarding(user.id)}
       />
     );
   }
 
-  // Still checking onboarding status
+  if (onboardingError) {
+    return (
+      <div className="min-h-dvh bg-background flex flex-col items-center justify-center gap-3 p-4">
+        <p role="alert">Could not load your onboarding status.</p>
+        <Button onClick={retryOnboardingStatus}>Try again</Button>
+      </div>
+    );
+  }
+
   if (onboardingCompleted === null) {
     return (
       <div className="min-h-dvh bg-background flex items-center justify-center">

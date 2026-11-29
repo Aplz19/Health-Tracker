@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { format, isSameDay } from "date-fns";
 import {
   Dialog,
   DialogContent,
@@ -15,8 +16,9 @@ import { Label } from "@/components/ui/label";
 
 interface AddWorkoutDialogProps {
   open: boolean;
+  selectedDate: Date;
   onOpenChange: (open: boolean) => void;
-  onConfirm: (name: string, startTime: string) => Promise<void>;
+  onConfirm: (name: string, startTime: string | null) => Promise<void>;
 }
 
 function getDefaultWorkoutName(): string {
@@ -28,18 +30,26 @@ function getDefaultWorkoutName(): string {
 
 export function AddWorkoutDialog({
   open,
+  selectedDate,
   onOpenChange,
   onConfirm,
 }: AddWorkoutDialogProps) {
-  const [name, setName] = useState(getDefaultWorkoutName);
+  const isToday = isSameDay(selectedDate, new Date());
+  const defaultName = isToday ? getDefaultWorkoutName() : "Workout";
+  const [name, setName] = useState(defaultName);
   const [isCreating, setIsCreating] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const handleConfirm = async () => {
     setIsCreating(true);
+    setError(null);
     try {
-      const startTime = new Date().toISOString();
-      await onConfirm(name || getDefaultWorkoutName(), startTime);
+      const now = new Date();
+      const startTime = isSameDay(selectedDate, now) ? now.toISOString() : null;
+      await onConfirm(name.trim() || defaultName, startTime);
       onOpenChange(false);
+    } catch {
+      setError("Could not create the workout. Try again.");
     } finally {
       setIsCreating(false);
     }
@@ -51,7 +61,7 @@ export function AddWorkoutDialog({
         <DialogHeader>
           <DialogTitle>Add Workout</DialogTitle>
           <DialogDescription>
-            Create a new workout session for today
+            Create a workout for {format(selectedDate, "EEEE, MMMM d, yyyy")}.
           </DialogDescription>
         </DialogHeader>
 
@@ -62,11 +72,13 @@ export function AddWorkoutDialog({
               id="name"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder={getDefaultWorkoutName()}
+              placeholder={defaultName}
               autoFocus
             />
           </div>
         </div>
+
+        {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
 
         <DialogFooter>
           <Button

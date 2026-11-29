@@ -1,6 +1,8 @@
 "use client";
 
-import { useState } from "react";
+import { getUnitDisplayName, getUnitShortLabel, parseAllServingSizes } from "@/lib/food/serving";
+
+import { useRef, useState } from "react";
 import {
   Dialog,
   DialogContent,
@@ -11,139 +13,6 @@ import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import type { Food } from "@/lib/supabase/types";
 
-interface ParsedServing {
-  amount: number;
-  unit: string;
-  gramsPerUnit: number;
-}
-
-// Weight/volume units and their conversion to grams
-const UNIT_TO_GRAMS: Record<string, number> = {
-  g: 1,
-  gram: 1,
-  grams: 1,
-  oz: 28.35,
-  ounce: 28.35,
-  ounces: 28.35,
-  lb: 453.6,
-  lbs: 453.6,
-  pound: 453.6,
-  pounds: 453.6,
-  kg: 1000,
-  ml: 1,
-  l: 1000,
-  liter: 1000,
-  liters: 1000,
-};
-
-const TRACKABLE_UNITS = ['g', 'gram', 'grams', 'oz', 'ounce', 'ounces', 'lb', 'lbs', 'pound', 'pounds', 'kg', 'ml', 'l', 'liter', 'liters'];
-
-// Normalize unit to canonical form
-function normalizeUnit(unit: string): string {
-  const normalized = unit.toLowerCase().replace(/s$/, '');
-  const canonicalMap: Record<string, string> = {
-    gram: 'g',
-    ounce: 'oz',
-    pound: 'lb',
-    liter: 'l',
-  };
-  return canonicalMap[normalized] || normalized;
-}
-
-// Parse serving size to find ALL trackable weight/volume units
-function parseAllServingSizes(servingSize: string, servingSizeGrams: number | null): ParsedServing[] {
-  const lowerServing = servingSize.toLowerCase();
-  const results: ParsedServing[] = [];
-  const foundUnits = new Set<string>();
-
-  for (const unit of TRACKABLE_UNITS) {
-    const regex = new RegExp(`(\\d+(?:\\.\\d+)?)\\s*${unit}(?:\\s|\\)|$|,)`, 'i');
-    const match = lowerServing.match(regex);
-    if (match) {
-      const canonicalUnit = normalizeUnit(unit);
-      if (foundUnits.has(canonicalUnit)) continue;
-      foundUnits.add(canonicalUnit);
-
-      const amount = parseFloat(match[1]);
-      const gramsPerUnit = UNIT_TO_GRAMS[unit] || 1;
-      results.push({
-        amount,
-        unit: canonicalUnit,
-        gramsPerUnit,
-      });
-    }
-  }
-
-  if (results.length === 0 && servingSizeGrams && servingSizeGrams > 0) {
-    results.push({
-      amount: servingSizeGrams,
-      unit: 'g',
-      gramsPerUnit: 1,
-    });
-    foundUnits.add('g');
-  }
-
-  // Auto-add complementary units for convenience
-  // If we have grams but not ounces, add ounces
-  if (foundUnits.has('g') && !foundUnits.has('oz')) {
-    const gramsEntry = results.find(r => r.unit === 'g');
-    if (gramsEntry) {
-      const ozAmount = Math.round((gramsEntry.amount / 28.35) * 100) / 100;
-      results.push({
-        amount: ozAmount,
-        unit: 'oz',
-        gramsPerUnit: 28.35,
-      });
-    }
-  }
-  // If we have ounces but not grams, add grams
-  if (foundUnits.has('oz') && !foundUnits.has('g')) {
-    const ozEntry = results.find(r => r.unit === 'oz');
-    if (ozEntry) {
-      const gramsAmount = Math.round(ozEntry.amount * 28.35);
-      results.push({
-        amount: gramsAmount,
-        unit: 'g',
-        gramsPerUnit: 1,
-      });
-    }
-  }
-
-  return results;
-}
-
-function getUnitDisplayName(unit: string): string {
-  const unitNames: Record<string, string> = {
-    g: "Grams",
-    gram: "Grams",
-    oz: "Ounces",
-    ounce: "Ounces",
-    lb: "Pounds",
-    pound: "Pounds",
-    kg: "Kilograms",
-    ml: "Milliliters",
-    l: "Liters",
-    liter: "Liters",
-  };
-  return unitNames[unit] || unit.charAt(0).toUpperCase() + unit.slice(1);
-}
-
-function getUnitShortLabel(unit: string): string {
-  const labels: Record<string, string> = {
-    g: "g",
-    gram: "g",
-    oz: "oz",
-    ounce: "oz",
-    lb: "lb",
-    pound: "lb",
-    kg: "kg",
-    ml: "ml",
-    l: "L",
-    liter: "L",
-  };
-  return labels[unit] || unit;
-}
-
 type UnitType = "serving" | "custom";
 
 interface EditFoodLogDialogProps {
@@ -151,7 +20,7 @@ interface EditFoodLogDialogProps {
   onOpenChange: (open: boolean) => void;
   food: Food;
   currentServings: number;
-  onSave: (servings: number) => void;
+  onSave: (servings: number) => Promise<void>;
 }
 
 export function EditFoodLogDialog({
@@ -161,6 +30,9 @@ export function EditFoodLogDialog({
   currentServings,
   onSave,
 }: EditFoodLogDialogProps) {
+  const saving = useRef(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [unit, setUnit] = useState<UnitType>("serving");
   const [amount, setAmount] = useState<number>(currentServings);
   const [selectedUnitIndex, setSelectedUnitIndex] = useState<number>(0);
@@ -171,44 +43,28 @@ export function EditFoodLogDialog({
   const parsedServing = parsedServings[currentUnitIndex] || null;
   const customUnitLabel = parsedServing ? getUnitShortLabel(parsedServing.unit) : "";
 
-  // Calculate the actual amount in a given unit based on current servings
-  const getAmountInUnit = (unitIndex: number): number => {
-    const ps = parsedServings[unitIndex];
-    if (!ps || !food.serving_size_grams) {
-      // Fallback: just multiply servings by the parsed amount
-      return currentServings * (ps?.amount || 1);
-    }
-    // Convert servings to grams, then to the target unit
-    const totalGrams = currentServings * food.serving_size_grams;
-    const amountInUnit = totalGrams / ps.gramsPerUnit;
-    // Round to reasonable precision
-    return Math.round(amountInUnit * 100) / 100;
-  };
+  const getAmountInUnit = (unitIndex: number) => currentServings * parsedServings[unitIndex].amount;
 
-  // Calculate the effective servings multiplier
-  const getServingsMultiplier = (): number => {
-    if (unit === "serving") {
-      return amount;
-    } else if (unit === "custom" && parsedServing && food.serving_size_grams) {
-      const userGrams = amount * parsedServing.gramsPerUnit;
-      return userGrams / food.serving_size_grams;
-    } else if (unit === "custom" && parsedServing) {
-      return amount / parsedServing.amount;
-    }
-    return amount;
-  };
+  const multiplier = unit === "custom" && parsedServing ? amount / parsedServing.amount : amount;
 
-  const multiplier = getServingsMultiplier();
-
-  const handleSave = () => {
-    if (amount > 0) {
-      onSave(multiplier);
+  const handleSave = async () => {
+    if (saving.current || !Number.isFinite(multiplier) || multiplier <= 0) return;
+    saving.current = true;
+    setIsSaving(true);
+    setError(null);
+    try {
+      await onSave(multiplier);
       onOpenChange(false);
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Could not save the food amount. Try again.");
+    } finally {
+      saving.current = false;
+      setIsSaving(false);
     }
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={(open) => { if (!saving.current) onOpenChange(open); }}>
       <DialogContent className="sm:max-w-md w-[95vw]">
         <DialogHeader>
           <DialogTitle>Edit Amount</DialogTitle>
@@ -317,8 +173,9 @@ export function EditFoodLogDialog({
             </div>
           </div>
 
-          <Button onClick={handleSave} className="w-full" disabled={amount <= 0}>
-            Save
+          {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+          <Button onClick={handleSave} className="w-full" disabled={isSaving || !Number.isFinite(multiplier) || multiplier <= 0}>
+            {isSaving ? "Saving…" : "Save"}
           </Button>
         </div>
       </DialogContent>
