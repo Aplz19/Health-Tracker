@@ -226,8 +226,12 @@ filter already-loaded personal data with `useMemo`.
 
 ## Database rollout
 
-SQL files are applied manually through the Supabase SQL editor. Production was
-migrated on 2026-07-10 after a locked snapshot was captured in
+Agents on the owner's Windows machine can use the Supabase Management API for
+schema checks and migrations. Run `git rev-parse --git-path info/supabase-agent.md`
+to locate the machine-specific project notes covering credential access, scope,
+expiry, and the verified project target. The Supabase SQL editor is also available.
+
+Production was migrated on 2026-07-10 after a locked snapshot was captured in
 `rollout_backup_20260710_1823`. The snapshot preserved 90 foods, 456 food logs,
 90 personal-library links, 28 saved-meal item links, and the prior database
 metadata. Three reviewed bundles then added 123 Chipotle, 147 Qdoba, and 515
