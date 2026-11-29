@@ -25,7 +25,7 @@
 
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { fetchCycles, fetchRecoveries, fetchSleep, getValidAccessToken } from "./client";
-import type { WhoopRecovery, WhoopSleep } from "./types";
+import { selectDailyCycles } from "./daily-cycles";
 
 /** Late-scored recoveries need a wide enough window to ever be collected. */
 export const DEFAULT_SYNC_LOOKBACK_DAYS = 7;
@@ -80,25 +80,20 @@ export async function syncWhoopRange(
     return { days: 0, withRecovery: 0, withSleep: 0, preserved: 0 };
   }
 
-  const recoveryByCycle = new Map<number, WhoopRecovery>();
-  for (const recovery of recoveries) recoveryByCycle.set(recovery.cycle_id, recovery);
-
-  const sleepByCycle = new Map<number, WhoopSleep>();
-  const sleepById = new Map<string, WhoopSleep>();
-  for (const sleep of sleeps) {
-    if (sleep.cycle_id) sleepByCycle.set(sleep.cycle_id, sleep);
-    if (sleep.id) sleepById.set(String(sleep.id), sleep);
-  }
+  const daysByDate = selectDailyCycles(cycles, recoveries, sleeps, (cycle) =>
+    getDateFromTimestamp(cycle.start)
+  );
 
   // Read what is already stored so a fetch that returns nothing cannot erase it.
-  const dates = [...new Set(cycles.filter((c) => c.start).map((c) => getDateFromTimestamp(c.start)))];
+  const dates = [...daysByDate.keys()];
   const existingByDate = new Map<string, Record<string, unknown>>();
   for (let i = 0; i < dates.length; i += 200) {
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from("whoop_data")
       .select("*")
       .eq("user_id", userId)
       .in("date", dates.slice(i, i + 200));
+    if (error) throw new Error(`Database error: ${error.message}`);
     for (const row of data ?? []) existingByDate.set(String(row.date), row);
   }
 
@@ -107,17 +102,10 @@ export async function syncWhoopRange(
   let preserved = 0;
   const rows = [];
 
-  for (const cycle of cycles) {
-    if (!cycle.start) continue;
-    const date = getDateFromTimestamp(cycle.start);
-    const existing = existingByDate.get(date) ?? {};
-    const recovery = recoveryByCycle.get(cycle.id);
-
-    // Recovery names the sleep it was computed from, which is more reliable
-    // than cycle_id on the sleep record itself.
-    const sleep =
-      sleepByCycle.get(cycle.id) ??
-      (recovery?.sleep_id ? sleepById.get(String(recovery.sleep_id)) : undefined);
+  for (const [date, { cycle, recovery, sleep }] of daysByDate) {
+    const stored = existingByDate.get(date);
+    // Only fill missing measurements from the cycle they belong to.
+    const existing = stored && (stored.cycle_id == null || stored.cycle_id === cycle.id) ? stored : {};
 
     let sleepDurationMinutes: number | null = null;
     let sleepScore: number | null = null;

@@ -7,7 +7,7 @@ import {
   fetchRecoveries,
   fetchSleep,
 } from "@/lib/whoop/client";
-import type { WhoopRecovery, WhoopSleep } from "@/lib/whoop/types";
+import { selectDailyCycles } from "@/lib/whoop/daily-cycles";
 
 function getSupabase() {
   // Use service role key for server operations (bypasses RLS)
@@ -101,30 +101,15 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    // Create lookup maps by cycle_id
-    const recoveryByCycle = new Map<number, WhoopRecovery>();
-    for (const recovery of recoveries) {
-      recoveryByCycle.set(recovery.cycle_id, recovery);
-    }
-
-    const sleepByCycle = new Map<number, WhoopSleep>();
-    for (const sleep of sleeps) {
-      if (sleep.cycle_id) {
-        sleepByCycle.set(sleep.cycle_id, sleep);
-      }
-    }
+    const daysByDate = selectDailyCycles(cycles, recoveries, sleeps, (cycle) =>
+      getDateFromTimestamp(cycle.start, cycle.timezone_offset)
+    );
 
     // Process and store data
     const supabase = getSupabase();
     const processedData = [];
 
-    for (const cycle of cycles) {
-      if (!cycle.start) continue;
-
-      const cycleDate = getDateFromTimestamp(cycle.start, cycle.timezone_offset);
-      const recovery = recoveryByCycle.get(cycle.id);
-      const sleep = sleepByCycle.get(cycle.id);
-
+    for (const [cycleDate, { cycle, recovery, sleep }] of daysByDate) {
       // Calculate sleep duration from sleep data
       let sleepDurationMinutes: number | null = null;
       let sleepScore: number | null = null;
